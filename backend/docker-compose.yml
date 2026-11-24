@@ -1,0 +1,29 @@
+services:
+  webchat-bridge:
+    build: .
+    container_name: webchat-bridge
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: 8000
+    ports:
+      # Bind API to localhost behind Caddy/nginx in production; switch to "8000:8000" only if intentionally exposed directly.
+      - "127.0.0.1:8000:8000"
+      # noVNC MUST remain bound to localhost only and accessed through an SSH tunnel.
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - bridge_data:/data
+    shm_size: "1gb"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  bridge_data:

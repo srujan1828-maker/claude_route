@@ -16,7 +16,9 @@ StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence"]
 class ToolDef(BaseModel):
     name: str
     description: str = ""
-    input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
+    input_schema: dict[str, Any] = Field(
+        default_factory=lambda: {"type": "object", "properties": {}}
+    )
 
 
 class MessageInput(BaseModel):

@@ -1,0 +1,138 @@
+{
+  "chatgpt": {
+    "url": "https://chatgpt.com/",
+    "prompt_input": [
+      "#prompt-textarea",
+      "div[contenteditable='true']#prompt-textarea",
+      "textarea[name='prompt-textarea']",
+      "div[contenteditable='true'][data-placeholder]",
+      "textarea[placeholder]"
+    ],
+    "send_button": [
+      "button[data-testid='send-button']",
+      "button[aria-label='Send prompt']",
+      "button[aria-label='Send message']",
+      "form button[type='submit']"
+    ],
+    "new_chat_button": [
+      "a[data-testid='create-new-chat-button']",
+      "button[data-testid='create-new-chat-button']",
+      "a[href='/']",
+      "button[aria-label='New chat']"
+    ],
+    "stop_button": [
+      "button[data-testid='stop-button']",
+      "button[aria-label='Stop streaming']",
+      "button[aria-label='Stop generating']"
+    ],
+    "assistant_message": [
+      "[data-message-author-role='assistant'] .markdown",
+      "[data-message-author-role='assistant']",
+      "article[data-testid^='conversation-turn-'] [data-message-author-role='assistant']"
+    ],
+    "logged_out_indicator": [
+      "button[data-testid='login-button']",
+      "button:has-text('Log in')",
+      "a:has-text('Log in')",
+      "[data-testid='auth-modal']"
+    ],
+    "captcha_indicator": [
+      "iframe[src*='challenges.cloudflare.com']",
+      "iframe[title*='challenge']",
+      "#challenge-running",
+      "#cf-turnstile",
+      "div:has-text('Verify you are human')"
+    ],
+    "rate_limit_indicator": [
+      "div:has-text('Too many requests')",
+      "div:has-text('You have reached our limit')",
+      "div:has-text('limit of messages')",
+      "[data-testid='rate-limit-banner']"
+    ],
+    "error_indicator": [
+      "div:has-text('Something went wrong')",
+      "div:has-text('There was an error generating a response')",
+      "button:has-text('Regenerate')",
+      "[data-testid='error-banner']"
+    ]
+  },
+  "mock": {
+    "url": "http://127.0.0.1:8099/",
+    "prompt_input": [
+      "#prompt-input",
+      "textarea[data-testid='prompt-input']",
+      "textarea"
+    ],
+    "send_button": [
+      "#send-button",
+      "button[data-testid='send-button']",
+      "button[type='submit']"
+    ],
+    "new_chat_button": [
+      "#new-chat-button",
+      "button[data-testid='new-chat-button']"
+    ],
+    "stop_button": [
+      "#stop-button",
+      "button[data-testid='stop-button']"
+    ],
+    "assistant_message": [
+      ".assistant-message",
+      "[data-message-author-role='assistant']"
+    ],
+    "logged_out_indicator": [
+      "#logged-out-banner",
+      "[data-state='logged_out']"
+    ],
+    "captcha_indicator": [
+      "#captcha-challenge",
+      "[data-state='captcha']"
+    ],
+    "rate_limit_indicator": [
+      "#rate-limit-banner",
+      "[data-state='rate_limited']"
+    ],
+    "error_indicator": [
+      "#error-banner",
+      "[data-state='error']"
+    ]
+  },
+  "template": {
+    "_comment": "Copy this entry to <DATA_DIR>/sites.json and customize selectors per role without redeploying. Each role takes an ordered list of CSS/Playwright fallback selectors; the first visible match is used.",
+    "url": "https://example-chat.invalid/",
+    "prompt_input": [
+      "textarea#chat-input",
+      "div[contenteditable='true']"
+    ],
+    "send_button": [
+      "button[type='submit']",
+      "button[aria-label='Send']"
+    ],
+    "new_chat_button": [
+      "button[aria-label='New chat']",
+      "a.new-chat"
+    ],
+    "stop_button": [
+      "button[aria-label='Stop generating']",
+      "button.stop-btn"
+    ],
+    "assistant_message": [
+      ".message.assistant",
+      "[data-role='assistant']"
+    ],
+    "logged_out_indicator": [
+      ".login-prompt",
+      "button:has-text('Sign in')"
+    ],
+    "captcha_indicator": [
+      "iframe[src*='captcha']",
+      ".captcha-challenge"
+    ],
+    "rate_limit_indicator": [
+      ".rate-limit-notice"
+    ],
+    "error_indicator": [
+      ".error-banner"
+    ]
+  }
+}
