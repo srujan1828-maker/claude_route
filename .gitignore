@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/playwright-report/
+frontend/test-results/
+
+# Local runtime & secrets
+.env
+.env.local
+backend/.env
+frontend/.env.local
+data/
+/data/
+*.log
+*.jsonl
+!.env.example

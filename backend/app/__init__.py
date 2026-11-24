@@ -1,0 +1,1 @@
+"""WebChat Bridge backend package."""
