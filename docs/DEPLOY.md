@@ -282,6 +282,7 @@ The Next.js dashboard communicates with the FastAPI backend exclusively through 
    | `BACKEND_ADMIN_KEY` | `sk-admin-...` | Must match `ADMIN_API_KEY` on the backend |
    | `DASHBOARD_PASSWORD` | `strong-login-password` | Password entered at `/login` to access the dashboard |
    | `SESSION_SECRET` | `32+ random characters` | HS256 secret used to sign `httpOnly` session cookies |
+   | `TRUST_PROXY` | `true` | Honors Vercel's `x-forwarded-for` header for login rate limiting (`false` locally) |
 
 4. Deploy the Vercel project.
 5. Copy the resulting Vercel URL (e.g. `https://webchat-bridge-ui.vercel.app`) and set it as `FRONTEND_ORIGIN` in your backend environment, then restart the backend.

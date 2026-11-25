@@ -108,8 +108,13 @@ export async function fetchRequests(params: {
   return bridgeFetch<PaginatedRequests>(qs ? `requests?${qs}` : "requests");
 }
 
-export async function fetchRequestDetail(id: string): Promise<LogRecord> {
-  return bridgeFetch<LogRecord>(`requests/${encodeURIComponent(id)}`);
+export async function fetchRequestDetail(
+  id: string,
+  signal?: AbortSignal
+): Promise<LogRecord> {
+  return bridgeFetch<LogRecord>(`requests/${encodeURIComponent(id)}`, {
+    signal,
+  });
 }
 
 export async function fetchConnectionInfo(): Promise<ConnectionInfo> {

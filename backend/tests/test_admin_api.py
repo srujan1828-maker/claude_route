@@ -13,6 +13,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
+from app.bridge.webchat import BrowserUnavailableError
 from app.config import Settings
 from app.main import create_app
 from app.models import CurrentJobInfo, LogRecord, RequestSummary, StorageSyncStatus
@@ -294,6 +295,23 @@ def test_admin_controls_and_config(tmp_path: Path) -> None:
         assert restart_resp.json() == {"ok": True, "bridge_state": "ready"}
         assert app.state.job_manager.restart_browser_called == 1
         assert app.state.driver.restart_called == 1
+
+        orig_restart_browser = app.state.job_manager.restart_browser
+
+        async def _failing_restart_browser() -> dict[str, Any]:
+            raise BrowserUnavailableError("No space left on device", bridge_state="error")
+
+        app.state.job_manager.restart_browser = _failing_restart_browser
+        try:
+            restart_fail = client.post("/admin/restart-browser", headers=ADMIN_HEADERS)
+            assert restart_fail.status_code == 503
+            assert restart_fail.json() == {
+                "ok": False,
+                "bridge_state": "error",
+                "detail": "No space left on device",
+            }
+        finally:
+            app.state.job_manager.restart_browser = orig_restart_browser
 
         shot_resp = client.post("/admin/screenshot", headers=ADMIN_HEADERS)
         assert shot_resp.status_code == 200

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronRight,
   Copy,
@@ -36,6 +36,16 @@ export function RequestsTab({ onError }: RequestsTabProps) {
   const [selected, setSelected] = useState<LogRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+
+  const closeDrawer = useCallback(() => {
+    selectedIdRef.current = null;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    setSelected(null);
+    setDetailLoading(false);
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQuery(query), 250);
@@ -76,23 +86,34 @@ export function RequestsTab({ onError }: RequestsTabProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setSelected(null);
+        closeDrawer();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      detailAbortRef.current?.abort();
+    };
+  }, [closeDrawer]);
 
   const openDetail = async (row: LogRecord) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    selectedIdRef.current = row.id;
     setSelected(row);
     setDetailLoading(true);
     try {
-      const full = await fetchRequestDetail(row.id);
-      setSelected(full);
+      const full = await fetchRequestDetail(row.id, controller.signal);
+      if (selectedIdRef.current === row.id) {
+        setSelected(full);
+      }
     } catch {
-      // Fall back to row summary already loaded
+      // Fall back to row summary already loaded (or aborted on close/switch)
     } finally {
-      setDetailLoading(false);
+      if (selectedIdRef.current === row.id) {
+        setDetailLoading(false);
+      }
     }
   };
 
@@ -302,7 +323,7 @@ export function RequestsTab({ onError }: RequestsTabProps) {
       {selected && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/50 backdrop-blur-xs"
-          onClick={() => setSelected(null)}
+          onClick={closeDrawer}
         >
           <div
             role="dialog"
@@ -322,7 +343,7 @@ export function RequestsTab({ onError }: RequestsTabProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setSelected(null)}
+                onClick={closeDrawer}
                 aria-label="Close request drawer"
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
               >

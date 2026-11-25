@@ -97,17 +97,20 @@ Run the complete stack locally with the built-in deterministic mock chat server 
    playwright install chromium
    ```
 
-2. **Start the local mock chat site (Terminal 1):**
+2. **Start the local mock chat site (Terminal 1, with `backend/.venv` activated):**
 
    ```bash
    cd backend
+   # Activate venv first (source .venv/bin/activate or .\.venv\Scripts\Activate.ps1)
+   # Or run .venv/bin/python (Linux/macOS) / .\.venv\Scripts\python.exe (Windows)
    python scripts/mock_chat_site.py
    ```
 
-3. **Start the FastAPI backend in mock mode (Terminal 2):**
+3. **Start the FastAPI backend in mock mode (Terminal 2, with `backend/.venv` activated):**
 
    ```bash
    cd backend
+   # Activate venv first (source .venv/bin/activate or .\.venv\Scripts\Activate.ps1)
    cp .env.example .env
    # Set MOCK_MODE=true, HEADLESS=true, DATA_DIR=./data in backend/.env
    uvicorn app.main:app --host 0.0.0.0 --port 8000

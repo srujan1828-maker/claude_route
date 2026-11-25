@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.auth import AnthropicHTTPException, KeyManager, require_admin_key
+from app.bridge.webchat import BrowserUnavailableError
 from app.config import RuntimeConfigManager, Settings
 from app.models import AdminStatusResponse, LogRecord, RuntimeConfig, RuntimeConfigPatch
 
@@ -158,16 +159,27 @@ async def resume_queue(request: Request) -> JSONResponse:
 
 
 @router.post("/restart-browser")
-async def restart_browser(request: Request) -> dict[str, Any]:
+async def restart_browser(request: Request) -> JSONResponse:
     """Restart the Playwright browser driver safely through the job manager."""
     job_manager = _get_state(request, "job_manager")
-    res = await _maybe_await(job_manager.restart_browser())
+    try:
+        res = await _maybe_await(job_manager.restart_browser())
+    except BrowserUnavailableError as exc:
+        logger.warning("Failed to restart browser: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "bridge_state": exc.bridge_state,
+                "detail": str(exc),
+            },
+        )
     if isinstance(res, dict) and "bridge_state" in res:
         bridge_state = res["bridge_state"]
     else:
         driver = _get_state(request, "driver")
         bridge_state = driver.get_state()["bridge_state"]
-    return {"ok": True, "bridge_state": bridge_state}
+    return JSONResponse(status_code=200, content={"ok": True, "bridge_state": bridge_state})
 
 
 @router.post("/screenshot")

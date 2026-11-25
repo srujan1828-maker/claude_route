@@ -278,7 +278,7 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
       await page.getByRole("tab", { name: "Live feed" }).click();
       await expect(page.getByText("job_finished")).toBeVisible();
 
-      // Requests tab & detail drawer
+      // Requests tab & detail drawer (including close-while-loading race guard)
       await page.getByRole("tab", { name: "Requests" }).click();
       const requestCell = page.getByRole("cell", {
         name: "Check repository status",
@@ -287,6 +287,20 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
       await requestCell.click();
       await expect(page.getByRole("dialog")).toContainText("Everything is clean.");
       await page.getByRole("button", { name: "Close request drawer" }).click();
+      await expect(page.getByRole("dialog")).toBeHidden();
+
+      // Close drawer while detail request is delayed -> must stay closed
+      await page.route("**/api/bridge/requests/req_001", async (route) => {
+        await new Promise((r) => setTimeout(r, 350));
+        await route.continue();
+      });
+      await requestCell.click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await page.getByRole("button", { name: "Close request drawer" }).click();
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await page.waitForTimeout(450);
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await page.unroute("**/api/bridge/requests/req_001");
 
       // Stats tab
       await page.getByRole("tab", { name: "Stats" }).click();
