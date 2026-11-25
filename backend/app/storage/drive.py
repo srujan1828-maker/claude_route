@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
@@ -94,12 +95,14 @@ class _DebouncedRemoteBackend(StorageBackend):
         event_bus: Any | None = None,
         max_retries: int = 3,
         backoff_base: float = 1.0,
+        file_lock: threading.Lock | None = None,
     ) -> None:
         self._file_path = Path(file_path)
         self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._event_bus = event_bus
         self._max_retries = max(0, int(max_retries))
         self._backoff_base = max(0.0, float(backoff_base))
+        self._file_lock = file_lock
 
         self._dirty = False
         self._shutting_down = False
@@ -190,6 +193,12 @@ class _DebouncedRemoteBackend(StorageBackend):
         if self._debounce_task is not None and self._debounce_task.done():
             self._debounce_task = None
 
+    def _read_payload_sync(self) -> bytes:
+        if self._file_lock is not None:
+            with self._file_lock:
+                return self._file_path.read_bytes() if self._file_path.exists() else b""
+        return self._file_path.read_bytes() if self._file_path.exists() else b""
+
     async def _sync_with_lock(
         self,
         *,
@@ -198,7 +207,7 @@ class _DebouncedRemoteBackend(StorageBackend):
     ) -> None:
         retries = self._max_retries if max_retries is None else max(0, int(max_retries))
         async with self._sync_lock:
-            payload = self._file_path.read_bytes() if self._file_path.exists() else b""
+            payload = await asyncio.to_thread(self._read_payload_sync)
             self._dirty = False
             last_err: str | None = None
 
@@ -295,6 +304,7 @@ class DriveStorageBackend(_DebouncedRemoteBackend):
         client: httpx.AsyncClient | None = None,
         max_retries: int = 3,
         backoff_base: float = 1.0,
+        file_lock: threading.Lock | None = None,
     ) -> None:
         super().__init__(
             file_path=file_path,
@@ -302,6 +312,7 @@ class DriveStorageBackend(_DebouncedRemoteBackend):
             event_bus=event_bus,
             max_retries=max_retries,
             backoff_base=backoff_base,
+            file_lock=file_lock,
         )
         self._client_id = client_id
         self._client_secret = client_secret
@@ -416,6 +427,7 @@ class S3StorageBackend(_DebouncedRemoteBackend):
         s3_client: Any | None = None,
         max_retries: int = 3,
         backoff_base: float = 1.0,
+        file_lock: threading.Lock | None = None,
     ) -> None:
         super().__init__(
             file_path=file_path,
@@ -423,6 +435,7 @@ class S3StorageBackend(_DebouncedRemoteBackend):
             event_bus=event_bus,
             max_retries=max_retries,
             backoff_base=backoff_base,
+            file_lock=file_lock,
         )
         self._bucket = bucket
         self._key = key
@@ -458,6 +471,7 @@ def create_storage_backend(
     settings: Any,
     log_path: Path,
     event_bus: Any | None = None,
+    file_lock: threading.Lock | None = None,
 ) -> StorageBackend:
     """Instantiate the configured StorageBackend from application settings."""
     backend_type = getattr(settings, "STORAGE_BACKEND", "local")
@@ -477,6 +491,7 @@ def create_storage_backend(
                 file_id=file_id,
                 debounce_seconds=debounce,
                 event_bus=event_bus,
+                file_lock=file_lock,
             )
         logger.warning(
             "STORAGE_BACKEND=drive requested but Google Drive credentials/file_id are incomplete; "
@@ -494,6 +509,7 @@ def create_storage_backend(
                 region=getattr(settings, "S3_REGION", "us-east-1"),
                 debounce_seconds=debounce,
                 event_bus=event_bus,
+                file_lock=file_lock,
             )
         logger.warning(
             "STORAGE_BACKEND=s3 requested but S3_BUCKET is empty; falling back to local storage"

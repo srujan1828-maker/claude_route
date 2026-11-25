@@ -434,3 +434,52 @@ async def test_drive_shutdown_single_attempt_closes_owned_client_and_post_shutdo
         st = await backend.sync_now()
         assert st.last_sync_status == "ok"
         assert temp_client.is_closed is True
+
+
+async def test_drive_coordinates_reads_with_logstore_file_lock(tmp_path: Path) -> None:
+    from app.storage.logstore import LogStore
+
+    log_path = tmp_path / "bridge_log.jsonl"
+    store = LogStore(log_path)
+    assert isinstance(store.file_lock, type(store._file_lock))
+
+    uploaded: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "tok_lock", "expires_in": 3600})
+        if request.method == "PATCH":
+            uploaded.append(request.content)
+            return httpx.Response(200, json={"id": "fid_lock"})
+        return httpx.Response(404)
+
+    cfg = SimpleNamespace(
+        STORAGE_BACKEND="drive",
+        DRIVE_SYNC_SECONDS=30,
+        GOOGLE_CLIENT_ID="cid",
+        GOOGLE_CLIENT_SECRET="csec",
+        GOOGLE_REFRESH_TOKEN="rtok",
+        DRIVE_FILE_ID="fid_lock",
+    )
+    backend = create_storage_backend(cfg, log_path, file_lock=store.file_lock)
+    assert isinstance(backend, DriveStorageBackend)
+    assert backend._file_lock is store.file_lock
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        backend._client = client
+        backend._owns_client = False
+
+        # Hold store.file_lock while simulating a write; sync_now must wait for lock release
+        store.file_lock.acquire()
+        try:
+            log_path.write_bytes(b'{"id":"locked"}\n')
+            sync_task = asyncio.create_task(backend.sync_now())
+            await asyncio.sleep(0.02)
+            assert uploaded == []
+        finally:
+            store.file_lock.release()
+
+        st = await sync_task
+        assert st.last_sync_status == "ok"
+        assert uploaded == [b'{"id":"locked"}\n']
+        await backend.shutdown()

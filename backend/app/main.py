@@ -285,26 +285,26 @@ def _build_lifespan(settings: Settings):
         event_bus: events.EventBus = app.state.event_bus
         runtime_config: RuntimeConfigManager = app.state.runtime_config
 
+        log_path = settings.DATA_DIR / "bridge_log.jsonl"
+        if getattr(app.state, "log_store", None) is None:
+            from app.storage.logstore import LogStore
+
+            app.state.log_store = LogStore(log_path=log_path)
+
         owns_storage = False
         if getattr(app.state, "storage_backend", None) is None:
             from app.storage.drive import create_storage_backend
 
-            log_path = settings.DATA_DIR / "bridge_log.jsonl"
             app.state.storage_backend = create_storage_backend(
                 settings,
                 log_path,
                 event_bus=event_bus,
+                file_lock=getattr(app.state.log_store, "file_lock", None),
             )
             owns_storage = True
 
-        if getattr(app.state, "log_store", None) is None:
-            from app.storage.logstore import LogStore
-
-            log_path = settings.DATA_DIR / "bridge_log.jsonl"
-            app.state.log_store = LogStore(
-                log_path=log_path,
-                storage_backend=app.state.storage_backend,
-            )
+        if hasattr(app.state.log_store, "set_storage_backend"):
+            app.state.log_store.set_storage_backend(app.state.storage_backend)
 
         owns_driver = False
         if getattr(app.state, "driver", None) is None:

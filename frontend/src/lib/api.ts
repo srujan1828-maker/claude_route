@@ -33,12 +33,16 @@ async function parseErrorMessage(res: Response): Promise<{
     const data = (await res.json()) as {
       error?: string | { message?: string };
       message?: string;
+      detail?: string;
       offline?: boolean;
     };
     const msg =
       typeof data.error === "string"
         ? data.error
-        : data.error?.message || data.message || `HTTP ${res.status}`;
+        : data.error?.message ||
+          data.detail ||
+          data.message ||
+          `HTTP ${res.status}`;
     return { message: msg, offline: Boolean(data.offline) || res.status === 502 };
   } catch {
     return {

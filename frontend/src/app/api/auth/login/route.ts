@@ -11,6 +11,7 @@ export const dynamic = "force-dynamic";
 
 const WINDOW_MS = 60_000;
 const MAX_FAILURES_PER_WINDOW = 8;
+const MAX_GLOBAL_FAILURES_PER_WINDOW = 25;
 const MAX_TRACKED_IPS = 2000;
 
 interface FailureRecord {
@@ -20,16 +21,23 @@ interface FailureRecord {
 }
 
 const failedLogins = new Map<string, FailureRecord>();
+const globalFailures: FailureRecord = {
+  count: 0,
+  windowStart: 0,
+  blockedUntil: 0,
+};
 
 function getClientIp(request: NextRequest): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+  if (process.env.TRUST_PROXY === "true") {
+    const forwarded = request.headers.get("x-forwarded-for");
+    if (forwarded) {
+      const first = forwarded.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = request.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
   }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  return "local";
+  return "direct";
 }
 
 function pruneStaleEntries(now: number): void {
@@ -39,6 +47,17 @@ function pruneStaleEntries(now: number): void {
       failedLogins.delete(ip);
     }
   }
+}
+
+function rateLimitResponse(blockedUntil: number, now: number): NextResponse {
+  const retryAfterSec = Math.max(1, Math.ceil((blockedUntil - now) / 1000));
+  return NextResponse.json(
+    { error: "Too many failed login attempts. Please wait and try again." },
+    {
+      status: 429,
+      headers: { "Retry-After": String(retryAfterSec) },
+    }
+  );
 }
 
 export async function POST(request: NextRequest) {
@@ -56,18 +75,12 @@ export async function POST(request: NextRequest) {
   const ip = getClientIp(request);
   const existing = failedLogins.get(ip);
 
+  if (globalFailures.blockedUntil > now) {
+    return rateLimitResponse(globalFailures.blockedUntil, now);
+  }
+
   if (existing && existing.blockedUntil > now) {
-    const retryAfterSec = Math.max(
-      1,
-      Math.ceil((existing.blockedUntil - now) / 1000)
-    );
-    return NextResponse.json(
-      { error: "Too many failed login attempts. Please wait and try again." },
-      {
-        status: 429,
-        headers: { "Retry-After": String(retryAfterSec) },
-      }
-    );
+    return rateLimitResponse(existing.blockedUntil, now);
   }
 
   let body: { password?: unknown } | null = null;
@@ -81,6 +94,21 @@ export async function POST(request: NextRequest) {
   if (!verifyDashboardPassword(password)) {
     pruneStaleEntries(now);
 
+    if (now - globalFailures.windowStart > WINDOW_MS) {
+      globalFailures.count = 1;
+      globalFailures.windowStart = now;
+      globalFailures.blockedUntil = 0;
+    } else {
+      globalFailures.count += 1;
+    }
+
+    if (globalFailures.count > MAX_GLOBAL_FAILURES_PER_WINDOW) {
+      const exp = globalFailures.count - MAX_GLOBAL_FAILURES_PER_WINDOW - 1;
+      const backoffMs = Math.min(300_000, 15_000 * 2 ** exp);
+      globalFailures.blockedUntil = now + backoffMs;
+      return rateLimitResponse(globalFailures.blockedUntil, now);
+    }
+
     const record: FailureRecord =
       existing && now - existing.windowStart <= WINDOW_MS
         ? { ...existing, count: existing.count + 1 }
@@ -91,14 +119,7 @@ export async function POST(request: NextRequest) {
       const backoffMs = Math.min(300_000, 15_000 * 2 ** exponent);
       record.blockedUntil = now + backoffMs;
       failedLogins.set(ip, record);
-      const retryAfterSec = Math.max(1, Math.ceil(backoffMs / 1000));
-      return NextResponse.json(
-        { error: "Too many failed login attempts. Please wait and try again." },
-        {
-          status: 429,
-          headers: { "Retry-After": String(retryAfterSec) },
-        }
-      );
+      return rateLimitResponse(record.blockedUntil, now);
     }
 
     failedLogins.set(ip, record);

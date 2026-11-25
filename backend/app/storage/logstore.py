@@ -76,6 +76,11 @@ class LogStore:
         """Attach or replace the storage synchronization backend."""
         self._storage_backend = backend
 
+    @property
+    def file_lock(self) -> threading.Lock:
+        """Return the lock serializing disk reads and appends for this log file."""
+        return self._file_lock
+
     @staticmethod
     def _redact_record(record: LogRecord) -> LogRecord:
         redacted_request = record.request.model_copy(

@@ -75,6 +75,11 @@ ADMIN_API_KEY=sk-admin-...
 FRONTEND_ORIGIN=https://your-dashboard.vercel.app
 PUBLIC_BASE_URL=https://bridge.example.com
 
+# Trust X-Forwarded-For only from your reverse proxy (default TRUST_PROXY=false uses --no-proxy-headers)
+# When Caddy/nginx runs on the same host via Docker port mapping, include the Docker bridge gateway/CIDR if needed.
+TRUST_PROXY=true
+FORWARDED_ALLOW_IPS=127.0.0.1,172.16.0.0/12
+
 # Enable noVNC temporarily for first-time manual login (localhost-only)
 ENABLE_NOVNC=true
 VNC_PASSWORD=replace-with-a-strong-vnc-password

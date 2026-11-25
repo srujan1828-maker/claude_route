@@ -179,8 +179,17 @@ class WebChatDriver:
             await self._start_unlocked()
 
     async def _start_unlocked(self) -> None:
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self.debug_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            self.debug_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            msg = f"Failed to initialize browser data directories: {exc}"
+            logger.error(msg)
+            changed = self._set_state("error", msg)
+            if changed:
+                await self._emit_state_changed("error", msg)
+            raise BrowserUnavailableError(msg, bridge_state="error") from exc
+
         self._reload_site_config()
 
         try:
@@ -458,13 +467,11 @@ class WebChatDriver:
         if new_chat:
             new_btn = await self._find_visible_locator("new_chat_button", timeout_ms=1500)
             if new_btn is not None:
-                prev_url = self._page.url or ""
                 await new_btn.click()
                 clear_deadline = time.monotonic() + 3.0
                 while time.monotonic() < clear_deadline:
                     count, _ = await self._count_assistant_messages()
-                    cur_url = self._page.url or ""
-                    if count == 0 or (cur_url and cur_url != prev_url):
+                    if count == 0:
                         break
                     await asyncio.sleep(0.05)
             elif self.target_url:

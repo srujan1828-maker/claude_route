@@ -628,7 +628,13 @@ def main() -> None:
         default=int(os.environ.get("MOCK_PORT", os.environ.get("PORT", "8099"))),
     )
     args = parser.parse_args()
-    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        create_app(),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        access_log=False,
+    )
 
 
 if __name__ == "__main__":

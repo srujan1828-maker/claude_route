@@ -10,6 +10,8 @@ ALLOW_NOPW_VNC="${ALLOW_NOPW_VNC:-false}"
 MOCK_MODE="${MOCK_MODE:-false}"
 START_LOCAL_MOCK="${START_LOCAL_MOCK:-true}"
 MOCK_SITE_URL="${MOCK_SITE_URL:-http://127.0.0.1:8099}"
+TRUST_PROXY="${TRUST_PROXY:-false}"
+FORWARDED_ALLOW_IPS="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
 
 mkdir -p "$DATA_DIR" "$DATA_DIR/profile" "$DATA_DIR/debug"
 
@@ -61,4 +63,9 @@ if [ "${MOCK_MODE,,}" = "true" ] && [ "${START_LOCAL_MOCK,,}" = "true" ]; then
     fi
 fi
 
-exec uvicorn app.main:app --host "${HOST:-0.0.0.0}" --port "${PORT:-8000}"
+UVICORN_PROXY_ARGS=(--no-proxy-headers)
+if [ "${TRUST_PROXY,,}" = "true" ]; then
+    UVICORN_PROXY_ARGS=(--proxy-headers --forwarded-allow-ips "$FORWARDED_ALLOW_IPS")
+fi
+
+exec uvicorn app.main:app --host "${HOST:-0.0.0.0}" --port "${PORT:-8000}" "${UVICORN_PROXY_ARGS[@]}"

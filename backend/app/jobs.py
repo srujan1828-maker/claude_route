@@ -474,7 +474,7 @@ class JobManager:
                         job, status="failed", latency_ms=elapsed, error=str(err)
                     )
                     await self._emit_event(
-                        "job_failed", {"job_id": job.job_id, "error": str(err)}
+                        "job_failed", {"job_id": job.job_id, "error": redact_secrets(str(err))}
                     )
                     if not job.future.done():
                         job.future.set_exception(err)
@@ -624,7 +624,7 @@ class JobManager:
                 "job_failed",
                 {
                     "job_id": job.job_id,
-                    "error": str(exc),
+                    "error": redact_secrets(str(exc)),
                     "bridge_state": exc.bridge_state,
                 },
             )
@@ -641,7 +641,7 @@ class JobManager:
             )
             await self._emit_event(
                 "job_failed",
-                {"job_id": job.job_id, "error": str(exc)},
+                {"job_id": job.job_id, "error": redact_secrets(str(exc))},
             )
             if not job.future.done():
                 job.future.set_exception(exc)

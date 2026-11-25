@@ -332,7 +332,9 @@ export function RequestsTab({ onError }: RequestsTabProps) {
 
             <div className="flex-1 space-y-5 overflow-y-auto p-6 text-xs">
               {detailLoading && (
-                <p className="text-xs text-slate-400">Refreshing full record...</p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Refreshing full record...
+                </p>
               )}
 
               {/* Metadata grid */}

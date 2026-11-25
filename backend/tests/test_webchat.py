@@ -393,3 +393,31 @@ async def test_chatgpt_selectors_ignore_conversation_message_text(
         assert await driver.check_health() == "ready"
     finally:
         await driver.stop()
+
+
+@pytest.mark.asyncio
+async def test_start_mkdir_oserror_raises_browser_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bus = RecordingEventBus()
+    driver = WebChatDriver(
+        data_dir=tmp_path,
+        headless=True,
+        mock_mode=True,
+        mock_site_url="http://127.0.0.1:8099",
+        event_bus=bus,
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "mkdir", _boom)
+
+    with pytest.raises(BrowserUnavailableError) as exc_info:
+        await driver.start()
+    assert exc_info.value.bridge_state == "error"
+    assert driver.get_state()["bridge_state"] == "error"
+    assert any(
+        ev == "state_changed" and data.get("bridge_state") == "error"
+        for ev, data in bus.events
+    )
