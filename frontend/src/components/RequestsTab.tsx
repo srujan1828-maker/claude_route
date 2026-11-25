@@ -107,11 +107,11 @@ export function RequestsTab({ onError }: RequestsTabProps) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="w-full min-w-0 space-y-4">
       {/* Search & Filter Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-1 flex-wrap items-center gap-3">
-          <div className="relative min-w-[220px] flex-1 max-w-md">
+        <div className="flex w-full min-w-0 flex-1 flex-wrap items-center gap-3">
+          <div className="relative w-full min-w-0 sm:min-w-[220px] sm:flex-1 sm:max-w-md">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
@@ -155,7 +155,7 @@ export function RequestsTab({ onError }: RequestsTabProps) {
       </div>
 
       {/* Requests Table */}
-      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+      <div className="w-full min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
         {loading ? (
           <div className="space-y-3 p-6">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -177,71 +177,111 @@ export function RequestsTab({ onError }: RequestsTabProps) {
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                  <th className="px-4 py-3">Timestamp</th>
-                  <th className="px-4 py-3">ID</th>
-                  <th className="px-4 py-3">Last User Prompt</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Latency</th>
-                  <th className="px-4 py-3 text-right">Tools</th>
-                  <th className="w-8 px-3 py-3">
-                    <span className="sr-only">Open details</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {items.map((row) => (
-                  <tr
-                    key={row.id}
-                    onClick={() => void openDetail(row)}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        void openDetail(row);
-                      }
-                    }}
-                    className="cursor-pointer transition hover:bg-slate-50 focus:bg-indigo-50/50 focus:outline-none dark:hover:bg-slate-800/60 dark:focus:bg-indigo-950/30"
-                  >
-                    <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-500 tabular-nums dark:text-slate-400">
-                      {row.ts ? row.ts.replace("T", " ").slice(0, 19) : "-"}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-slate-700 dark:text-slate-300">
+          <>
+            {/* Mobile stacked cards (<640px) to prevent horizontal overflow */}
+            <div className="divide-y divide-slate-100 sm:hidden dark:divide-slate-800">
+              {items.map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  onClick={() => void openDetail(row)}
+                  className="flex w-full min-w-0 flex-col gap-1.5 px-4 py-3 text-left text-xs transition hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono font-medium text-slate-700 dark:text-slate-300">
                       {row.id.slice(0, 12)}
-                    </td>
-                    <td className="max-w-xs truncate px-4 py-3 text-slate-800 dark:text-slate-200">
-                      {row.request?.last_user_text || "(empty)"}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3">
-                      <span
-                        className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${
-                          STATUS_BADGES[row.status] ??
-                          "bg-slate-100 text-slate-700 border-slate-200"
-                        }`}
-                      >
-                        {row.status}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                      {row.latency_ms} ms
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600 dark:text-slate-300">
-                      <span className="inline-flex items-center gap-1">
-                        <Wrench className="h-3 w-3 text-slate-400" aria-hidden="true" />
-                        {row.tool_calls?.length ?? 0}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-slate-400">
-                      <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                    </td>
+                    </span>
+                    <span
+                      className={`inline-flex shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${
+                        STATUS_BADGES[row.status] ??
+                        "bg-slate-100 text-slate-700 border-slate-200"
+                      }`}
+                    >
+                      {row.status}
+                    </span>
+                  </div>
+                  <p className="line-clamp-2 break-words text-slate-800 dark:text-slate-200">
+                    {row.request?.last_user_text || "(empty)"}
+                  </p>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                    <span className="font-mono">
+                      {row.ts ? row.ts.replace("T", " ").slice(0, 19) : "-"}
+                    </span>
+                    <span>
+                      {row.latency_ms} ms • {row.tool_calls?.length ?? 0} tools
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            {/* Desktop table (>=640px) */}
+            <div className="hidden w-full max-w-full overflow-x-auto sm:block">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                    <th className="px-4 py-3">Timestamp</th>
+                    <th className="px-4 py-3">ID</th>
+                    <th className="px-4 py-3">Last User Prompt</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3 text-right">Latency</th>
+                    <th className="px-4 py-3 text-right">Tools</th>
+                    <th className="w-8 px-3 py-3">
+                      <span className="sr-only">Open details</span>
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {items.map((row) => (
+                    <tr
+                      key={row.id}
+                      onClick={() => void openDetail(row)}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void openDetail(row);
+                        }
+                      }}
+                      className="cursor-pointer transition hover:bg-slate-50 focus:bg-indigo-50/50 focus:outline-none dark:hover:bg-slate-800/60 dark:focus:bg-indigo-950/30"
+                    >
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-600 tabular-nums dark:text-slate-300">
+                        {row.ts ? row.ts.replace("T", " ").slice(0, 19) : "-"}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-slate-700 dark:text-slate-300">
+                        {row.id.slice(0, 12)}
+                      </td>
+                      <td className="max-w-xs truncate px-4 py-3 text-slate-800 dark:text-slate-200">
+                        {row.request?.last_user_text || "(empty)"}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3">
+                        <span
+                          className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${
+                            STATUS_BADGES[row.status] ??
+                            "bg-slate-100 text-slate-700 border-slate-200"
+                          }`}
+                        >
+                          {row.status}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {row.latency_ms} ms
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600 dark:text-slate-300">
+                        <span className="inline-flex items-center gap-1">
+                          <Wrench className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                          {row.tool_calls?.length ?? 0}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-slate-400">
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
 
         {nextCursor && (
@@ -273,9 +313,9 @@ export function RequestsTab({ onError }: RequestsTabProps) {
           >
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
               <div>
-                <h3 className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                <h2 className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
                   {selected.id}
-                </h3>
+                </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {selected.ts} • {selected.model} • {selected.latency_ms} ms
                 </p>
@@ -336,9 +376,9 @@ export function RequestsTab({ onError }: RequestsTabProps) {
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <h4 className="font-semibold text-slate-700 dark:text-slate-200">
+                  <h3 className="font-semibold text-slate-700 dark:text-slate-200">
                     Last User Text
-                  </h4>
+                  </h3>
                   <button
                     type="button"
                     onClick={() =>
@@ -360,9 +400,9 @@ export function RequestsTab({ onError }: RequestsTabProps) {
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <h4 className="font-semibold text-slate-700 dark:text-slate-200">
+                  <h3 className="font-semibold text-slate-700 dark:text-slate-200">
                     Reply Text
-                  </h4>
+                  </h3>
                   <button
                     type="button"
                     onClick={() =>
@@ -380,18 +420,18 @@ export function RequestsTab({ onError }: RequestsTabProps) {
               </div>
 
               <div>
-                <h4 className="mb-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                <h3 className="mb-1.5 font-semibold text-slate-700 dark:text-slate-200">
                   Tool Calls ({selected.tool_calls?.length ?? 0})
-                </h4>
+                </h3>
                 <pre className="max-h-56 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
                   {JSON.stringify(selected.tool_calls ?? [], null, 2)}
                 </pre>
               </div>
 
               <div>
-                <h4 className="mb-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                <h3 className="mb-1.5 font-semibold text-slate-700 dark:text-slate-200">
                   Full Flattened Prompt
-                </h4>
+                </h3>
                 {selected.full_prompt ? (
                   <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
                     {selected.full_prompt}

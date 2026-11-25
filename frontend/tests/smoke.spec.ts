@@ -60,7 +60,10 @@ function startMockBackend(): Promise<{
           total_tokens_est: { input: 2400, output: 1100 },
           hourly: [{ bucket: "2026-11-24T12:00", count: 12, errors: 1 }],
           daily: [{ bucket: "2026-11-24", count: 12, errors: 1 }],
-          tool_counts: { bash: 5, read_file: 3 },
+          tool_counts: [
+            { name: "bash", count: 5 },
+            { name: "read_file", count: 3 },
+          ],
         })
       );
       return;
@@ -133,8 +136,7 @@ function startMockBackend(): Promise<{
         JSON.stringify({
           base_url: `http://127.0.0.1:${MOCK_BACKEND_PORT}`,
           model: "web-bridge",
-          agent_api_key: "sk-bridge-mock-agent-key",
-          env_lines: `export ANTHROPIC_BASE_URL="http://127.0.0.1:${MOCK_BACKEND_PORT}"\nexport ANTHROPIC_AUTH_TOKEN="sk-bridge-mock-agent-key"\nexport ANTHROPIC_MODEL="web-bridge"\nexport ANTHROPIC_SMALL_FAST_MODEL="web-bridge"`,
+          env_lines: `ANTHROPIC_BASE_URL=http://127.0.0.1:${MOCK_BACKEND_PORT}\nANTHROPIC_AUTH_TOKEN=sk-bridge-mock-agent-key\nANTHROPIC_MODEL=web-bridge\nANTHROPIC_SMALL_FAST_MODEL=web-bridge`,
           curl_example: "curl -sS http://127.0.0.1:18999/v1/messages",
         })
       );
@@ -278,8 +280,11 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
 
       // Requests tab & detail drawer
       await page.getByRole("tab", { name: "Requests" }).click();
-      await expect(page.getByText("Check repository status")).toBeVisible();
-      await page.getByText("Check repository status").click();
+      const requestCell = page.getByRole("cell", {
+        name: "Check repository status",
+      });
+      await expect(requestCell).toBeVisible();
+      await requestCell.click();
       await expect(page.getByRole("dialog")).toContainText("Everything is clean.");
       await page.getByRole("button", { name: "Close request drawer" }).click();
 
@@ -305,6 +310,25 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
         "href",
         "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view"
       );
+
+      // Verify path traversal & non-allowlisted bridge endpoints are blocked (400)
+      const traversalRes = await page.request.get(
+        "/api/bridge/status%2f..%2fv1%2fmessages"
+      );
+      expect(traversalRes.status()).toBe(400);
+      const unknownSegRes = await page.request.get("/api/bridge/v1/messages");
+      expect(unknownSegRes.status()).toBe(400);
+
+      // Verify mobile viewport (375x812) has no horizontal overflow on Requests tab
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.getByRole("tab", { name: "Requests" }).click();
+      await expect(
+        page.locator("p").filter({ hasText: "Check repository status" })
+      ).toBeVisible();
+      const hasOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(hasOverflow).toBe(false);
 
       // Verify secret never leaked to browser
       const pageContent = await page.content();

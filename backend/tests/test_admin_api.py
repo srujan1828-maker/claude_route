@@ -43,11 +43,13 @@ class FakeDriver:
 
 
 class FakeJobManager:
-    def __init__(self) -> None:
+    def __init__(self, driver: FakeDriver) -> None:
+        self._driver = driver
         self.paused = False
         self.pause_reason: str | None = None
         self.cancelled_ids: list[str] = []
         self.active_ids = {"job_running_1"}
+        self.restart_browser_called = 0
 
     def status(self) -> dict[str, Any]:
         return {
@@ -67,9 +69,19 @@ class FakeJobManager:
         self.paused = True
         self.pause_reason = reason
 
-    def resume(self) -> None:
-        self.paused = False
-        self.pause_reason = None
+    async def resume(self) -> tuple[bool, str]:
+        state = self._driver.bridge_state
+        if state == "ready" and self._driver.browser_alive:
+            self.paused = False
+            self.pause_reason = None
+            return True, state
+        self.paused = True
+        return False, state
+
+    async def restart_browser(self) -> dict[str, Any]:
+        self.restart_browser_called += 1
+        await self._driver.restart()
+        return self._driver.get_state()
 
     def cancel(self, job_id: str) -> bool:
         self.cancelled_ids.append(job_id)
@@ -175,8 +187,9 @@ def _build_admin_test_app(tmp_path: Path):
         VERSION="0.1.0-test",
     )
     app = create_app(settings)
-    app.state.driver = FakeDriver()
-    app.state.job_manager = FakeJobManager()
+    driver = FakeDriver()
+    app.state.driver = driver
+    app.state.job_manager = FakeJobManager(driver)
     app.state.log_store = FakeLogStore()
     app.state.storage_backend = FakeStorageBackend()
     return app
@@ -201,7 +214,13 @@ def test_healthz_and_readyz(tmp_path: Path) -> None:
         assert rz_paused.status_code == 503
         assert rz_paused.json()["paused"] is True
 
-        app.state.job_manager.resume()
+        app.state.job_manager.paused = False
+        app.state.driver.browser_alive = False
+        rz_dead = client.get("/readyz")
+        assert rz_dead.status_code == 503
+        assert rz_dead.json()["browser_alive"] is False
+
+        app.state.driver.browser_alive = True
         app.state.driver.bridge_state = "captcha"
         rz_captcha = client.get("/readyz")
         assert rz_captcha.status_code == 503
@@ -256,13 +275,24 @@ def test_admin_controls_and_config(tmp_path: Path) -> None:
         assert pause_resp.json() == {"paused": True}
         assert app.state.job_manager.pause_reason == "manual"
 
+        # Cannot resume while browser is in captcha/unhealthy state -> 409 Conflict
+        app.state.driver.bridge_state = "captcha"
+        resume_fail = client.post("/admin/resume", headers=ADMIN_HEADERS)
+        assert resume_fail.status_code == 409
+        assert resume_fail.json()["paused"] is True
+        assert resume_fail.json()["bridge_state"] == "captcha"
+
+        # Resume succeeds once browser is ready -> 200
+        app.state.driver.bridge_state = "ready"
         resume_resp = client.post("/admin/resume", headers=ADMIN_HEADERS)
         assert resume_resp.status_code == 200
-        assert resume_resp.json() == {"paused": False}
+        assert resume_resp.json()["paused"] is False
+        assert resume_resp.json()["bridge_state"] == "ready"
 
         restart_resp = client.post("/admin/restart-browser", headers=ADMIN_HEADERS)
         assert restart_resp.status_code == 200
         assert restart_resp.json() == {"ok": True, "bridge_state": "ready"}
+        assert app.state.job_manager.restart_browser_called == 1
         assert app.state.driver.restart_called == 1
 
         shot_resp = client.post("/admin/screenshot", headers=ADMIN_HEADERS)

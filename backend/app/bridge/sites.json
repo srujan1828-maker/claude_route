@@ -32,28 +32,29 @@
     ],
     "logged_out_indicator": [
       "button[data-testid='login-button']",
-      "button:has-text('Log in')",
-      "a:has-text('Log in')",
-      "[data-testid='auth-modal']"
+      "[data-testid='auth-modal']",
+      "nav button:has-text('Log in')",
+      "header button:has-text('Log in')",
+      "main a[href*='/auth/login']"
     ],
     "captcha_indicator": [
       "iframe[src*='challenges.cloudflare.com']",
       "iframe[title*='challenge']",
       "#challenge-running",
       "#cf-turnstile",
-      "div:has-text('Verify you are human')"
+      "[role='dialog']:has-text('Verify you are human')"
     ],
     "rate_limit_indicator": [
-      "div:has-text('Too many requests')",
-      "div:has-text('You have reached our limit')",
-      "div:has-text('limit of messages')",
-      "[data-testid='rate-limit-banner']"
+      "[data-testid='rate-limit-banner']",
+      "[role='alert']:has-text('Too many requests')",
+      "[role='alert']:has-text('You have reached our limit')",
+      "[role='dialog']:has-text('limit of messages')"
     ],
     "error_indicator": [
-      "div:has-text('Something went wrong')",
-      "div:has-text('There was an error generating a response')",
-      "button:has-text('Regenerate')",
-      "[data-testid='error-banner']"
+      "[data-testid='error-banner']",
+      "[role='alert']:has-text('Something went wrong')",
+      "[role='alert']:has-text('There was an error generating a response')",
+      "div.text-token-text-error:not([data-message-author-role] *)"
     ]
   },
   "mock": {

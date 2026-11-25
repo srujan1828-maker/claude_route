@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files/{file_id}"
+SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 5.0
 
 
 def _now_iso() -> str:
@@ -102,12 +103,19 @@ class _DebouncedRemoteBackend(StorageBackend):
 
         self._dirty = False
         self._shutting_down = False
+        self._closed = False
         self._last_sync_at: str | None = None
         self._last_sync_status: str = "idle"
         self._last_error: str | None = None
 
         self._sync_lock = asyncio.Lock()
+        self._wake_event: asyncio.Event | None = None
         self._debounce_task: asyncio.Task[None] | None = None
+
+    def _get_wake_event(self) -> asyncio.Event:
+        if self._wake_event is None:
+            self._wake_event = asyncio.Event()
+        return self._wake_event
 
     def _target_url(self) -> str | None:
         return None
@@ -116,7 +124,7 @@ class _DebouncedRemoteBackend(StorageBackend):
         return None
 
     @abstractmethod
-    async def _upload_once(self, payload: bytes) -> None:
+    async def _upload_once(self, payload: bytes, timeout_seconds: float | None = None) -> None:
         """Perform a single upload attempt; raise on failure."""
 
     def _on_attempt_error(self, exc: Exception) -> None:
@@ -137,45 +145,66 @@ class _DebouncedRemoteBackend(StorageBackend):
 
     def notify_dirty(self) -> None:
         self._dirty = True
-        if self._shutting_down:
+        if self._shutting_down or self._closed:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
         if self._debounce_task is None or self._debounce_task.done():
+            self._get_wake_event().clear()
             self._debounce_task = loop.create_task(self._debounced_sync())
 
     async def _debounced_sync(self) -> None:
-        try:
-            while self._dirty and not self._shutting_down:
-                await asyncio.sleep(self._debounce_seconds)
-                if not self._dirty or self._shutting_down:
-                    break
-                await self._sync_with_lock()
-                if self._last_sync_status == "error":
-                    break
-        except asyncio.CancelledError:
-            return
+        wake = self._get_wake_event()
+        while self._dirty and not self._shutting_down and not self._closed:
+            if wake.is_set():
+                break
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=self._debounce_seconds)
+                break
+            except TimeoutError:
+                pass
 
-    async def _cancel_debounce_task(self) -> None:
+            if not self._dirty or self._shutting_down or self._closed or wake.is_set():
+                break
+            await self._sync_with_lock()
+            if self._last_sync_status == "error":
+                break
+
+    async def _wake_and_wait_debounce(self, timeout: float | None = None) -> None:
+        """Signal any sleeping debounce loop to wake without cancelling an active upload."""
+        self._get_wake_event().set()
         task = self._debounce_task
         current = asyncio.current_task()
         if task is not None and not task.done() and task is not current:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            if timeout is None:
                 await task
-        self._debounce_task = None
+            else:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+                except TimeoutError:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        if self._debounce_task is not None and self._debounce_task.done():
+            self._debounce_task = None
 
-    async def _sync_with_lock(self) -> None:
+    async def _sync_with_lock(
+        self,
+        *,
+        max_retries: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        retries = self._max_retries if max_retries is None else max(0, int(max_retries))
         async with self._sync_lock:
             payload = self._file_path.read_bytes() if self._file_path.exists() else b""
             self._dirty = False
             last_err: str | None = None
 
-            for attempt in range(self._max_retries + 1):
+            for attempt in range(retries + 1):
                 try:
-                    await self._upload_once(payload)
+                    await self._upload_once(payload, timeout_seconds=timeout_seconds)
                     self._last_sync_at = _now_iso()
                     self._last_sync_status = "ok"
                     self._last_error = None
@@ -194,7 +223,7 @@ class _DebouncedRemoteBackend(StorageBackend):
                 except Exception as exc:
                     self._on_attempt_error(exc)
                     last_err = redact_secrets(str(exc)) or exc.__class__.__name__
-                    if attempt < self._max_retries:
+                    if attempt < retries:
                         delay = self._backoff_base * (2**attempt)
                         if delay > 0:
                             await asyncio.sleep(delay)
@@ -213,7 +242,7 @@ class _DebouncedRemoteBackend(StorageBackend):
             )
 
     async def sync_now(self) -> StorageSyncStatus:
-        await self._cancel_debounce_task()
+        await self._wake_and_wait_debounce()
         try:
             await self._sync_with_lock()
         except Exception as exc:
@@ -224,14 +253,18 @@ class _DebouncedRemoteBackend(StorageBackend):
 
     async def shutdown(self) -> None:
         self._shutting_down = True
-        await self._cancel_debounce_task()
+        await self._wake_and_wait_debounce(timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS)
         if self._dirty:
             try:
-                await self._sync_with_lock()
+                await self._sync_with_lock(
+                    max_retries=0,
+                    timeout_seconds=SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                )
             except Exception as exc:
                 self._last_sync_status = "error"
                 self._last_error = redact_secrets(str(exc))
                 logger.warning("Failed to flush storage on shutdown: %s", self._last_error)
+        self._closed = True
 
     def status(self) -> StorageSyncStatus:
         return StorageSyncStatus(
@@ -291,19 +324,26 @@ class DriveStorageBackend(_DebouncedRemoteBackend):
             self._owns_client = True
         return self._client
 
-    async def _ensure_access_token(self, client: httpx.AsyncClient) -> str:
+    async def _ensure_access_token(
+        self,
+        client: httpx.AsyncClient,
+        timeout_seconds: float | None = None,
+    ) -> str:
         if self._access_token and time.monotonic() < self._token_expires_at:
             return self._access_token
 
-        resp = await client.post(
-            GOOGLE_TOKEN_URL,
-            data={
+        post_kwargs: dict[str, Any] = {
+            "data": {
                 "client_id": self._client_id,
                 "client_secret": self._client_secret,
                 "refresh_token": self._refresh_token,
                 "grant_type": "refresh_token",
-            },
-        )
+            }
+        }
+        if timeout_seconds is not None:
+            post_kwargs["timeout"] = timeout_seconds
+
+        resp = await client.post(GOOGLE_TOKEN_URL, **post_kwargs)
         resp.raise_for_status()
         data = resp.json()
         token = data.get("access_token")
@@ -319,26 +359,45 @@ class DriveStorageBackend(_DebouncedRemoteBackend):
             self._access_token = None
             self._token_expires_at = 0.0
 
-    async def _upload_once(self, payload: bytes) -> None:
-        client = self._get_client()
-        token = await self._ensure_access_token(client)
+    async def _upload_with_client(
+        self,
+        client: httpx.AsyncClient,
+        payload: bytes,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        token = await self._ensure_access_token(client, timeout_seconds=timeout_seconds)
         upload_url = GOOGLE_DRIVE_UPLOAD_URL.format(file_id=self._file_id)
-        resp = await client.patch(
-            upload_url,
-            params={"uploadType": "media"},
-            headers={
+        patch_kwargs: dict[str, Any] = {
+            "params": {"uploadType": "media"},
+            "headers": {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/x-ndjson",
             },
-            content=payload,
-        )
+            "content": payload,
+        }
+        if timeout_seconds is not None:
+            patch_kwargs["timeout"] = timeout_seconds
+
+        resp = await client.patch(upload_url, **patch_kwargs)
         resp.raise_for_status()
 
+    async def _upload_once(self, payload: bytes, timeout_seconds: float | None = None) -> None:
+        if self._closed and self._owns_client:
+            async with httpx.AsyncClient(timeout=timeout_seconds or 30.0) as temp_client:
+                await self._upload_with_client(temp_client, payload, timeout_seconds)
+            return
+
+        client = self._get_client()
+        await self._upload_with_client(client, payload, timeout_seconds)
+
     async def shutdown(self) -> None:
-        await super().shutdown()
-        if self._owns_client and self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        try:
+            await super().shutdown()
+        finally:
+            self._closed = True
+            if self._owns_client and self._client is not None:
+                await self._client.aclose()
+                self._client = None
 
 
 class S3StorageBackend(_DebouncedRemoteBackend):
@@ -380,15 +439,19 @@ class S3StorageBackend(_DebouncedRemoteBackend):
             self._s3_client = boto3.client("s3", region_name=self._region)
         return self._s3_client
 
-    async def _upload_once(self, payload: bytes) -> None:
+    async def _upload_once(self, payload: bytes, timeout_seconds: float | None = None) -> None:
         client = self._get_s3_client()
-        await asyncio.to_thread(
+        coro = asyncio.to_thread(
             client.put_object,
             Bucket=self._bucket,
             Key=self._key,
             Body=payload,
             ContentType="application/x-ndjson",
         )
+        if timeout_seconds is not None:
+            await asyncio.wait_for(coro, timeout=timeout_seconds)
+        else:
+            await coro
 
 
 def create_storage_backend(

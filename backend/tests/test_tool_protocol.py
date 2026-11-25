@@ -107,6 +107,29 @@ def test_parse_ignores_fenced_code_blocks_but_parses_top_level() -> None:
     assert "secret.env" in parsed.content_blocks[0]["text"]
 
 
+def test_parse_ignores_tilde_fenced_code_blocks_but_parses_top_level() -> None:
+    raw = (
+        "Example in a CommonMark tilde fence:\n"
+        "~~~~markdown\n"
+        "```\n"
+        '@@TOOL_CALL@@{"name": "read_file", "input": {"path": "fenced.env"}}@@END@@\n'
+        "```\n"
+        "~~~~\n"
+        "And a 3-tilde fence:\n"
+        "~~~\n"
+        '@@TOOL_CALL@@{"name": "read_file", "input": {"path": "also_fenced.env"}}@@END@@\n'
+        "~~~\n"
+        '@@TOOL_CALL@@{"name": "read_file", "input": {"path": "real.py"}}@@END@@'
+    )
+    parsed = parse_reply(raw, _sample_tools())
+    assert parsed.validation_errors == []
+    assert parsed.stop_reason == "tool_use"
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0]["input"] == {"path": "real.py"}
+    assert "fenced.env" in parsed.content_blocks[0]["text"]
+    assert "also_fenced.env" in parsed.content_blocks[0]["text"]
+
+
 def test_parse_validation_errors_collected() -> None:
     tools = _sample_tools()
 

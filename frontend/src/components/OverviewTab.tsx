@@ -275,7 +275,7 @@ export function OverviewTab({
             </div>
           ) : (
             <>
-              <div className="mt-2 text-lg font-semibold text-slate-400 dark:text-slate-500">
+              <div className="mt-2 text-lg font-semibold text-slate-600 dark:text-slate-300">
                 Idle
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
@@ -322,9 +322,9 @@ export function OverviewTab({
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               Requests / min (Recent Hourly Rate)
-            </h3>
+            </h2>
           </div>
           {stats && (
             <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">

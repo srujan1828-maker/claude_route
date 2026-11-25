@@ -7,11 +7,10 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function extractAgentKey(info: ConnectionInfo): string | null {
-  if (info.agent_api_key && info.agent_api_key.trim().length > 0) {
-    return info.agent_api_key.trim();
-  }
   if (info.env_lines) {
-    const match = info.env_lines.match(/ANTHROPIC_AUTH_TOKEN=([^\s\r\n"']+)/);
+    const match = info.env_lines.match(
+      /ANTHROPIC_AUTH_TOKEN=["']?([^\s\r\n"']+)["']?/
+    );
     if (match?.[1]) {
       return match[1].trim();
     }

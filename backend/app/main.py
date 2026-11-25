@@ -68,15 +68,27 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def configure_logging(level: int = logging.INFO) -> None:
-    """Configure root structured JSON logging."""
-    root = logging.getLogger()
-    root.setLevel(level)
+def _apply_logger_config(
+    target_logger: logging.Logger,
+    level: int,
+    *,
+    propagate: bool,
+) -> None:
+    target_logger.setLevel(level)
+    target_logger.propagate = propagate
+    kept = [h for h in target_logger.handlers if "LogCaptureHandler" in type(h).__name__]
+    target_logger.handlers = kept
     handler = logging.StreamHandler()
     handler.setFormatter(JsonLogFormatter())
     handler.addFilter(_SecretRedactFilter())
-    root.handlers.clear()
-    root.addHandler(handler)
+    target_logger.addHandler(handler)
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """Configure structured JSON logging with secret redaction across root and uvicorn."""
+    _apply_logger_config(logging.getLogger(), level, propagate=True)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        _apply_logger_config(logging.getLogger(name), level, propagate=False)
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +135,8 @@ class MaxBodySizeMiddleware:
             if message["type"] == "http.request":
                 total_bytes += len(message.get("body", b""))
                 if total_bytes > self.max_bytes:
+                    scope["_body_too_large"] = True
+                    scope["_max_body_bytes"] = self.max_bytes
                     raise _PayloadTooLargeError()
             return message
 
@@ -217,7 +231,11 @@ class ScopedCORSMiddleware:
 
 def _rate_limit_key(request: Request) -> str:
     api_key = extract_api_key(request)
-    if api_key:
+    key_manager: KeyManager | None = getattr(request.app.state, "key_manager", None)
+    if api_key and key_manager is not None and (
+        key_manager.verify_agent_key(api_key) == "ok"
+        or key_manager.verify_admin_key(api_key) == "ok"
+    ):
         digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
         return f"key:{digest}"
     return f"ip:{get_remote_address(request)}"
@@ -332,8 +350,7 @@ def _build_lifespan(settings: Settings):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI WebChat Bridge application."""
-    if not logging.getLogger().handlers:
-        configure_logging()
+    configure_logging()
 
     cfg = settings or Settings()
     app = FastAPI(
@@ -375,6 +392,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         exc: StarletteHTTPException,
     ) -> JSONResponse:
+        if request.scope.get("_body_too_large"):
+            limit = request.scope.get("_max_body_bytes", cfg.MAX_BODY_BYTES)
+            return anthropic_error(
+                413,
+                "request_too_large",
+                f"Request body exceeds limit of {limit} bytes",
+            )
         if isinstance(exc, AnthropicHTTPException):
             return anthropic_error(exc.status_code, exc.error_type, exc.error_message)
         message = str(exc.detail) if exc.detail else "HTTP error"
@@ -385,6 +409,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
+        if request.scope.get("_body_too_large"):
+            limit = request.scope.get("_max_body_bytes", cfg.MAX_BODY_BYTES)
+            return anthropic_error(
+                413,
+                "request_too_large",
+                f"Request body exceeds limit of {limit} bytes",
+            )
         status_code = 400 if request.url.path.startswith("/v1") else 422
         details = "; ".join(
             f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
@@ -394,6 +425,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def _unhandled_exc_handler(request: Request, exc: Exception) -> JSONResponse:
+        if request.scope.get("_body_too_large"):
+            limit = request.scope.get("_max_body_bytes", cfg.MAX_BODY_BYTES)
+            return anthropic_error(
+                413,
+                "request_too_large",
+                f"Request body exceeds limit of {limit} bytes",
+            )
         logger.exception("Unhandled application error on %s", request.url.path)
         return anthropic_error(500, "api_error", "Internal server error")
 
@@ -408,20 +446,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if driver is None or job_manager is None:
             return JSONResponse(
                 status_code=503,
-                content={"status": "not_ready", "bridge_state": "starting", "paused": False},
+                content={
+                    "status": "not_ready",
+                    "bridge_state": "starting",
+                    "browser_alive": False,
+                    "paused": False,
+                },
             )
         driver_state = driver.get_state()
         jm_status = job_manager.status()
         bridge_state = driver_state.get("bridge_state", "error")
+        browser_alive = bool(driver_state.get("browser_alive", False))
         paused = bool(jm_status.get("paused", False))
-        if bridge_state == "ready" and not paused:
+        if bridge_state == "ready" and browser_alive and not paused:
             return JSONResponse(
                 status_code=200,
-                content={"status": "ready", "bridge_state": bridge_state, "paused": False},
+                content={
+                    "status": "ready",
+                    "bridge_state": bridge_state,
+                    "browser_alive": True,
+                    "paused": False,
+                },
             )
         return JSONResponse(
             status_code=503,
-            content={"status": "not_ready", "bridge_state": bridge_state, "paused": paused},
+            content={
+                "status": "not_ready",
+                "bridge_state": bridge_state,
+                "browser_alive": browser_alive,
+                "paused": paused,
+            },
         )
 
     agent_rate_dep = _make_rate_limit_dependency("agent", cfg.RATE_LIMIT_AGENT)

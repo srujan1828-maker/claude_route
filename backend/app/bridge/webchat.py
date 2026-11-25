@@ -15,6 +15,14 @@ from playwright.async_api import BrowserContext, Locator, Page, Playwright, asyn
 
 from app.models import BridgeState
 
+try:
+    from app.storage.redaction import redact_secrets
+except ImportError:  # pragma: no cover
+
+    def redact_secrets(text: str | None) -> str:
+        return text or ""
+
+
 logger = logging.getLogger(__name__)
 
 _BUNDLED_SITES_PATH = Path(__file__).resolve().parent / "sites.json"
@@ -99,6 +107,7 @@ class WebChatDriver:
         self._page: Page | None = None
         self._bridge_state: BridgeState = "starting"
         self._last_error: str | None = None
+        self._op_lock = asyncio.Lock()
 
     def _reload_site_config(self) -> None:
         configs = load_site_configs(self.data_dir, self._explicit_sites_path)
@@ -115,7 +124,7 @@ class WebChatDriver:
             return
         payload: dict[str, Any] = {"bridge_state": state, "target_site": self.target_site}
         if reason:
-            payload["reason"] = reason
+            payload["reason"] = redact_secrets(reason)
         try:
             await self.event_bus.emit("state_changed", payload)
         except Exception:
@@ -131,45 +140,72 @@ class WebChatDriver:
         if self._context is None or self._page is None:
             return False
         try:
+            if hasattr(self._context, "is_closed") and self._context.is_closed():
+                return False
+        except Exception:
+            pass
+        try:
             return not self._page.is_closed()
         except Exception:
             return False
 
     def get_state(self) -> dict[str, Any]:
-        """Return current driver state snapshot."""
+        """Return current driver state snapshot, checking live browser status."""
+        alive = self._browser_alive()
         current_url = ""
-        if self._browser_alive() and self._page is not None:
+        bridge_state: BridgeState = self._bridge_state
+        last_error = self._last_error
+
+        if alive and self._page is not None:
             try:
                 current_url = self._page.url
             except Exception:
                 current_url = ""
+        elif bridge_state == "ready":
+            bridge_state = "error"
+            last_error = last_error or "Browser context is not running."
+
         return {
-            "bridge_state": self._bridge_state,
-            "browser_alive": self._browser_alive(),
-            "last_error": self._last_error,
+            "bridge_state": bridge_state,
+            "browser_alive": alive,
+            "last_error": last_error,
             "target_site": self.target_site,
             "current_url": current_url,
         }
 
     async def start(self) -> None:
         """Start Playwright persistent Chromium context and navigate to target site."""
+        async with self._op_lock:
+            await self._start_unlocked()
+
+    async def _start_unlocked(self) -> None:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.debug_dir.mkdir(parents=True, exist_ok=True)
         self._reload_site_config()
 
-        if self._playwright is None:
-            self._playwright = await async_playwright().start()
+        try:
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
 
-        self._context = await self._playwright.chromium.launch_persistent_context(
-            user_data_dir=str(self.profile_dir),
-            headless=self.headless,
-            viewport={"width": 1280, "height": 800},
-        )
-        self._page = (
-            self._context.pages[0]
-            if self._context.pages
-            else await self._context.new_page()
-        )
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self.profile_dir),
+                headless=self.headless,
+                viewport={"width": 1280, "height": 800},
+            )
+            self._page = (
+                self._context.pages[0]
+                if self._context.pages
+                else await self._context.new_page()
+            )
+        except Exception as exc:
+            msg = f"Failed to launch Playwright browser: {exc}"
+            logger.exception(msg)
+            await self._stop_unlocked()
+            changed = self._set_state("error", msg)
+            if changed:
+                await self._emit_state_changed("error", msg)
+            return
+
         self._set_state("starting", None)
 
         if self.target_url:
@@ -183,10 +219,14 @@ class WebChatDriver:
                     await self._emit_state_changed("error", msg)
                 return
 
-        await self.check_health()
+        await self._check_health_unlocked()
 
     async def stop(self) -> None:
         """Close Playwright context and stop Playwright cleanly."""
+        async with self._op_lock:
+            await self._stop_unlocked()
+
+    async def _stop_unlocked(self) -> None:
         if self._context is not None:
             try:
                 await self._context.close()
@@ -203,8 +243,9 @@ class WebChatDriver:
 
     async def restart(self) -> None:
         """Stop and restart the persistent browser context."""
-        await self.stop()
-        await self.start()
+        async with self._op_lock:
+            await self._stop_unlocked()
+            await self._start_unlocked()
 
     def _selectors_for(self, role: str) -> list[str]:
         val = self._site_config.get(role, [])
@@ -215,12 +256,12 @@ class WebChatDriver:
         return []
 
     async def _save_debug_screenshot(self, prefix: str = "fail") -> Path | None:
-        self.debug_dir.mkdir(parents=True, exist_ok=True)
         if not self._browser_alive() or self._page is None:
             return None
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%f")
         out_path = self.debug_dir / f"{prefix}_{ts}.png"
         try:
+            self.debug_dir.mkdir(parents=True, exist_ok=True)
             await self._page.screenshot(path=str(out_path), type="png")
             return out_path
         except Exception:
@@ -271,7 +312,7 @@ class WebChatDriver:
 
     async def _detect_blocking_state(self) -> tuple[BridgeState, str, str] | None:
         """Inspect page for captcha, logged-out, rate-limit, or error indicators."""
-        if self._page is None:
+        if not self._browser_alive() or self._page is None:
             return ("error", "page", "Browser page is not initialized.")
 
         checks: list[tuple[BridgeState, str, str]] = [
@@ -292,6 +333,13 @@ class WebChatDriver:
 
     async def _assert_no_blocking_state(self) -> None:
         """Raise BrowserUnavailableError if any blocking indicator is visible."""
+        if not self._browser_alive() or self._page is None or self._page.is_closed():
+            msg = "Browser page closed unexpectedly."
+            changed = self._set_state("error", msg)
+            if changed:
+                await self._emit_state_changed("error", msg)
+            raise BrowserUnavailableError(msg, bridge_state="error", selector="browser")
+
         detected = await self._detect_blocking_state()
         if detected is None:
             return
@@ -304,6 +352,10 @@ class WebChatDriver:
 
     async def check_health(self) -> BridgeState:
         """Evaluate current browser and webchat page readiness."""
+        async with self._op_lock:
+            return await self._check_health_unlocked()
+
+    async def _check_health_unlocked(self) -> BridgeState:
         if not self._browser_alive() or self._page is None:
             changed = self._set_state("error", "Browser context is not running.")
             if changed:
@@ -332,7 +384,7 @@ class WebChatDriver:
         return "error"
 
     async def _is_stop_visible(self) -> bool:
-        if self._page is None:
+        if self._page is None or self._page.is_closed():
             return False
         for selector in self._selectors_for("stop_button"):
             try:
@@ -343,7 +395,7 @@ class WebChatDriver:
         return False
 
     async def _click_stop_if_visible(self) -> None:
-        if self._page is None:
+        if self._page is None or self._page.is_closed():
             return
         for selector in self._selectors_for("stop_button"):
             try:
@@ -356,7 +408,7 @@ class WebChatDriver:
 
     async def _count_assistant_messages(self) -> tuple[int, str | None]:
         """Return (message_count, matching_selector) for assistant_message role."""
-        if self._page is None:
+        if self._page is None or self._page.is_closed():
             return 0, None
         for selector in self._selectors_for("assistant_message"):
             try:
@@ -372,7 +424,7 @@ class WebChatDriver:
         self, preferred_selector: str | None = None
     ) -> tuple[int, str]:
         """Return (count, text_of_last_assistant_message)."""
-        if self._page is None:
+        if self._page is None or self._page.is_closed():
             return 0, ""
         selectors = self._selectors_for("assistant_message")
         if preferred_selector and preferred_selector in selectors:
@@ -393,8 +445,8 @@ class WebChatDriver:
         return 0, ""
 
     async def _prepare_conversation(self, new_chat: bool) -> None:
-        """Navigate or start a new chat when requested."""
-        if self._page is None:
+        """Navigate or start a new chat when requested, waiting for DOM reset."""
+        if self._page is None or self._page.is_closed():
             raise BrowserUnavailableError("Browser is not started.", bridge_state="error")
 
         current_url = self._page.url or ""
@@ -406,8 +458,15 @@ class WebChatDriver:
         if new_chat:
             new_btn = await self._find_visible_locator("new_chat_button", timeout_ms=1500)
             if new_btn is not None:
+                prev_url = self._page.url or ""
                 await new_btn.click()
-                await asyncio.sleep(0.05)
+                clear_deadline = time.monotonic() + 3.0
+                while time.monotonic() < clear_deadline:
+                    count, _ = await self._count_assistant_messages()
+                    cur_url = self._page.url or ""
+                    if count == 0 or (cur_url and cur_url != prev_url):
+                        break
+                    await asyncio.sleep(0.05)
             elif self.target_url:
                 await self._page.goto(self.target_url, wait_until="domcontentloaded", timeout=30000)
 
@@ -442,6 +501,24 @@ class WebChatDriver:
         cancel_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> str:
         """Send a prompt to the webchat UI and wait until the reply finishes streaming."""
+        async with self._op_lock:
+            return await self._send_prompt_unlocked(
+                prompt=prompt,
+                new_chat=new_chat,
+                timeout_s=timeout_s,
+                stable_s=stable_s,
+                cancel_check=cancel_check,
+            )
+
+    async def _send_prompt_unlocked(
+        self,
+        *,
+        prompt: str,
+        new_chat: bool,
+        timeout_s: int,
+        stable_s: float,
+        cancel_check: Callable[[], Awaitable[bool]] | None,
+    ) -> str:
         if not self._browser_alive() or self._page is None:
             raise BrowserUnavailableError(
                 "Browser is not running.", bridge_state="error", selector="browser"
@@ -451,14 +528,14 @@ class WebChatDriver:
         await self._assert_no_blocking_state()
 
         prompt_loc = await self._require_locator("prompt_input", timeout_ms=5000)
-        send_loc = await self._require_locator("send_button", timeout_ms=5000)
-
         prev_count, preferred_sel = await self._count_assistant_messages()
         await self._insert_prompt(prompt_loc, prompt)
+        send_loc = await self._require_locator("send_button", timeout_ms=5000)
         await send_loc.click()
 
         deadline = time.monotonic() + float(timeout_s)
-        saw_new_or_stop = False
+        saw_stop = False
+        saw_new_message = False
         last_text = ""
         last_change_at = time.monotonic()
 
@@ -466,6 +543,13 @@ class WebChatDriver:
             if cancel_check is not None and await cancel_check():
                 await self._click_stop_if_visible()
                 raise asyncio.CancelledError("Prompt execution cancelled.")
+
+            if not self._browser_alive() or self._page is None or self._page.is_closed():
+                msg = "Browser page closed unexpectedly while waiting for reply."
+                changed = self._set_state("error", msg)
+                if changed:
+                    await self._emit_state_changed("error", msg)
+                raise BrowserUnavailableError(msg, bridge_state="error", selector="browser")
 
             await self._assert_no_blocking_state()
 
@@ -476,22 +560,22 @@ class WebChatDriver:
 
             stop_visible = await self._is_stop_visible()
             if stop_visible:
-                saw_new_or_stop = True
+                saw_stop = True
 
             count, current_text = await self._latest_assistant_text(preferred_sel)
             if count > prev_count:
-                saw_new_or_stop = True
+                saw_new_message = True
 
             now = time.monotonic()
             if current_text != last_text:
                 last_text = current_text
                 last_change_at = now
 
+            has_nonempty_reply = saw_new_message and current_text != ""
+            finished_empty_gen = saw_stop and not stop_visible
             if (
-                saw_new_or_stop
-                and not stop_visible
-                and count > prev_count
-                and current_text != ""
+                not stop_visible
+                and (has_nonempty_reply or finished_empty_gen)
                 and (now - last_change_at) >= stable_s
             ):
                 changed = self._set_state("ready", None)
@@ -503,9 +587,10 @@ class WebChatDriver:
 
     async def screenshot(self) -> bytes:
         """Capture and return a PNG screenshot of the current browser page."""
-        if not self._browser_alive() or self._page is None:
-            raise BrowserUnavailableError(
-                "Browser page is not available for screenshot.",
-                bridge_state=self._bridge_state,
-            )
-        return await self._page.screenshot(type="png")
+        async with self._op_lock:
+            if not self._browser_alive() or self._page is None:
+                raise BrowserUnavailableError(
+                    "Browser page is not available for screenshot.",
+                    bridge_state=self._bridge_state,
+                )
+            return await self._page.screenshot(type="png")

@@ -5,16 +5,49 @@ import { getBackendConfig } from "@/lib/server-config";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const ALLOWED_FIRST_SEGMENTS = new Set([
+  "status",
+  "requests",
+  "stats",
+  "export",
+  "events",
+  "sync",
+  "pause",
+  "resume",
+  "restart-browser",
+  "screenshot",
+  "cancel",
+  "config",
+  "connection",
+  "keys",
+]);
+
+function hasUnsafeChars(seg: string): boolean {
+  return (
+    seg.length === 0 ||
+    seg === "." ||
+    seg === ".." ||
+    seg.includes("%") ||
+    seg.includes("?") ||
+    seg.includes("#") ||
+    seg.includes("/") ||
+    seg.includes("\\") ||
+    seg.includes(".")
+  );
+}
+
 function isSafePath(segments: string[]): boolean {
   if (!segments || segments.length === 0) return false;
-  return segments.every(
-    (seg) =>
-      seg.length > 0 &&
-      seg !== "." &&
-      seg !== ".." &&
-      !seg.includes("/") &&
-      !seg.includes("\\")
-  );
+  if (!ALLOWED_FIRST_SEGMENTS.has(segments[0])) return false;
+  return segments.every((seg) => {
+    if (hasUnsafeChars(seg)) return false;
+    try {
+      const decoded = decodeURIComponent(seg);
+      return !hasUnsafeChars(decoded);
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function handleProxy(
@@ -104,9 +137,28 @@ async function handleProxy(
   // Screenshot binary pass-through
   if (joinedPath === "screenshot") {
     if (!backendRes.ok) {
-      const errText = await backendRes.text().catch(() => "Screenshot failed");
+      const rawErr = await backendRes.text().catch(() => "");
+      let errorMessage = "Screenshot failed";
+      if (rawErr) {
+        try {
+          const parsed = JSON.parse(rawErr) as {
+            error?: string | { message?: string };
+            message?: string;
+            detail?: string;
+          };
+          errorMessage =
+            (typeof parsed.error === "string"
+              ? parsed.error
+              : parsed.error?.message) ||
+            parsed.message ||
+            parsed.detail ||
+            errorMessage;
+        } catch {
+          errorMessage = rawErr;
+        }
+      }
       return NextResponse.json(
-        { error: errText },
+        { error: errorMessage },
         { status: backendRes.status }
       );
     }

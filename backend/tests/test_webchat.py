@@ -299,3 +299,97 @@ async def test_mock_tool_call_and_followup_turn_end_to_end(
         assert "WebChat Bridge README contents" in raw2
     finally:
         await driver.stop()
+
+
+@pytest.mark.asyncio
+async def test_send_button_hidden_until_prompt_inserted(
+    tmp_path: Path, mock_server: MockChatServer
+) -> None:
+    driver = WebChatDriver(
+        data_dir=tmp_path,
+        headless=True,
+        mock_mode=True,
+        mock_site_url=mock_server.url,
+    )
+    await driver.start()
+    try:
+        assert driver._page is not None
+        # Hide send button when prompt input is empty (simulating ChatGPT UI)
+        await driver._page.evaluate(
+            """() => {
+                const inp = document.getElementById('prompt-input');
+                const btn = document.getElementById('send-button');
+                const sync = () => {
+                    btn.style.display = inp.value.trim() ? 'inline-block' : 'none';
+                };
+                inp.addEventListener('input', sync);
+                sync();
+            }"""
+        )
+        reply = await driver.send_prompt(
+            "MOCK_RESPONSE:Works after fill",
+            new_chat=False,
+            stable_s=0.2,
+        )
+        assert reply == "Works after fill"
+    finally:
+        await driver.stop()
+
+
+@pytest.mark.asyncio
+async def test_closed_page_detected_dynamically_in_state_and_send_prompt(
+    tmp_path: Path, mock_server: MockChatServer
+) -> None:
+    driver = WebChatDriver(
+        data_dir=tmp_path,
+        headless=True,
+        mock_mode=True,
+        mock_site_url=mock_server.url,
+    )
+    await driver.start()
+    try:
+        assert driver.get_state()["bridge_state"] == "ready"
+        assert driver._page is not None
+        await driver._page.close()
+
+        state = driver.get_state()
+        assert state["browser_alive"] is False
+        assert state["bridge_state"] == "error"
+
+        with pytest.raises(BrowserUnavailableError) as exc_info:
+            await driver.send_prompt("hello", new_chat=True, stable_s=0.2)
+        assert exc_info.value.bridge_state == "error"
+    finally:
+        await driver.stop()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_selectors_ignore_conversation_message_text(
+    tmp_path: Path, mock_server: MockChatServer
+) -> None:
+    driver = WebChatDriver(
+        data_dir=tmp_path,
+        headless=True,
+        mock_mode=False,
+        target_site="chatgpt",
+    )
+    await driver.start()
+    try:
+        assert driver._page is not None
+        await driver._page.set_content(
+            """
+            <main>
+              <div data-message-author-role="user">
+                <p>My app says: Something went wrong and Too many requests. Also Log in.</p>
+              </div>
+              <div data-message-author-role="assistant">
+                <div class="markdown">Let us debug Something went wrong!</div>
+                <button type="button">Regenerate</button>
+              </div>
+              <textarea id="prompt-textarea"></textarea>
+            </main>
+            """
+        )
+        assert await driver.check_health() == "ready"
+    finally:
+        await driver.stop()

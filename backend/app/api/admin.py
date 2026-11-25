@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.auth import AnthropicHTTPException, KeyManager, require_admin_key
 from app.config import RuntimeConfigManager, Settings
@@ -133,20 +134,40 @@ async def pause_queue(request: Request) -> dict[str, bool]:
 
 
 @router.post("/resume")
-async def resume_queue(request: Request) -> dict[str, bool]:
-    """Resume processing of incoming /v1/messages jobs."""
+async def resume_queue(request: Request) -> JSONResponse:
+    """Verify browser health and resume processing of incoming /v1/messages jobs."""
     job_manager = _get_state(request, "job_manager")
-    await _maybe_await(job_manager.resume())
-    return {"paused": False}
+    result = await _maybe_await(job_manager.resume())
+    if isinstance(result, tuple) and len(result) == 2:
+        ok, state = bool(result[0]), str(result[1])
+    else:
+        driver = _get_state(request, "driver")
+        state = str(driver.get_state().get("bridge_state", "unknown"))
+        ok = bool(result) if isinstance(result, bool) else (state == "ready")
+
+    if not ok:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "paused": True,
+                "bridge_state": state,
+                "detail": f"Cannot resume: browser state is {state}",
+            },
+        )
+    return JSONResponse(status_code=200, content={"paused": False, "bridge_state": state})
 
 
 @router.post("/restart-browser")
 async def restart_browser(request: Request) -> dict[str, Any]:
-    """Restart the Playwright browser driver."""
-    driver = _get_state(request, "driver")
-    await _maybe_await(driver.restart())
-    state = driver.get_state()
-    return {"ok": True, "bridge_state": state["bridge_state"]}
+    """Restart the Playwright browser driver safely through the job manager."""
+    job_manager = _get_state(request, "job_manager")
+    res = await _maybe_await(job_manager.restart_browser())
+    if isinstance(res, dict) and "bridge_state" in res:
+        bridge_state = res["bridge_state"]
+    else:
+        driver = _get_state(request, "driver")
+        bridge_state = driver.get_state()["bridge_state"]
+    return {"ok": True, "bridge_state": bridge_state}
 
 
 @router.post("/screenshot")

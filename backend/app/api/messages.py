@@ -33,15 +33,15 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["messages"])
 
+_WEB_BRIDGE_MODEL: dict[str, Any] = {
+    "id": "web-bridge",
+    "type": "model",
+    "display_name": "WebChat Bridge",
+    "created_at": "2025-01-01T00:00:00Z",
+}
+
 _MODELS_RESPONSE: dict[str, Any] = {
-    "data": [
-        {
-            "id": "web-bridge",
-            "type": "model",
-            "display_name": "WebChat Bridge",
-            "created_at": "2025-01-01T00:00:00Z",
-        }
-    ],
+    "data": [_WEB_BRIDGE_MODEL],
     "has_more": False,
     "first_id": "web-bridge",
     "last_id": "web-bridge",
@@ -204,6 +204,14 @@ async def list_models() -> dict[str, Any]:
     return _MODELS_RESPONSE
 
 
+@router.get("/models/{model_id}", dependencies=[Depends(require_agent_key)])
+async def retrieve_model(model_id: str) -> Any:
+    """Return metadata for a specific model ID or Anthropic 404 not_found_error."""
+    if model_id == _WEB_BRIDGE_MODEL["id"]:
+        return _WEB_BRIDGE_MODEL
+    return anthropic_error(404, "not_found_error", f"Model '{model_id}' not found.")
+
+
 @router.post("/messages/count_tokens", dependencies=[Depends(require_agent_key)])
 async def count_tokens(request: Request, body: CountTokensRequest) -> dict[str, int]:
     """Estimate input token count from the flattened prompt length."""
@@ -219,11 +227,6 @@ async def create_message(request: Request, body: MessagesRequest) -> Any:
     job_manager = getattr(request.app.state, "job_manager", None)
     if job_manager is None:
         return anthropic_error(503, "overloaded_error", "Job manager is not initialized.")
-
-    # Read current runtime_config snapshot if configured on app.state.
-    runtime_cfg_mgr = getattr(request.app.state, "runtime_config", None)
-    if runtime_cfg_mgr is not None:
-        _ = runtime_cfg_mgr.get()
 
     ip_hash = _client_ip_hash(request)
 

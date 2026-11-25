@@ -30,7 +30,7 @@ class MessagesRequest(BaseModel):
     model: str = "web-bridge"
     max_tokens: int = Field(default=4096, ge=1)
     system: str | list[dict[str, Any]] | None = None
-    messages: list[MessageInput]
+    messages: list[MessageInput] = Field(..., min_length=1)
     tools: list[ToolDef] | None = None
     tool_choice: dict[str, Any] | str | None = None
     stream: bool = False
@@ -42,7 +42,7 @@ class MessagesRequest(BaseModel):
 class CountTokensRequest(BaseModel):
     model: str = "web-bridge"
     system: str | list[dict[str, Any]] | None = None
-    messages: list[MessageInput]
+    messages: list[MessageInput] = Field(..., min_length=1)
     tools: list[ToolDef] | None = None
 
 

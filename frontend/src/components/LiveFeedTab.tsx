@@ -2,10 +2,12 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Pause, Play, Radio, Trash2 } from "lucide-react";
+import { BridgeApiError, fetchStatus } from "@/lib/api";
 import type { BridgeEvent } from "@/lib/types";
 
 interface LiveFeedTabProps {
   onBackendOffline?: () => void;
+  onError?: (err: unknown) => void;
 }
 
 const MAX_EVENTS = 250;
@@ -26,7 +28,7 @@ function getEventBadgeStyle(type: string): string {
   return "bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950/70 dark:text-sky-200 dark:border-sky-800";
 }
 
-export function LiveFeedTab({ onBackendOffline }: LiveFeedTabProps) {
+export function LiveFeedTab({ onBackendOffline, onError }: LiveFeedTabProps) {
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [paused, setPaused] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -39,6 +41,7 @@ export function LiveFeedTab({ onBackendOffline }: LiveFeedTabProps) {
 
   useEffect(() => {
     const es = new EventSource("/api/bridge/events");
+    let disposed = false;
     setConnected("connecting");
 
     const pushEvent = (raw: string) => {
@@ -76,13 +79,32 @@ export function LiveFeedTab({ onBackendOffline }: LiveFeedTabProps) {
 
     es.onerror = () => {
       setConnected("error");
-      onBackendOffline?.();
+      // Probe /api/bridge/status before triggering global offline banner
+      // so transient SSE reconnects do not falsely report Backend offline.
+      void fetchStatus()
+        .then(() => {
+          // Backend is reachable; EventSource will reconnect automatically
+        })
+        .catch((err) => {
+          if (disposed) return;
+          if (err instanceof BridgeApiError && err.unauthorized) {
+            onError?.(err);
+            return;
+          }
+          if (
+            err instanceof BridgeApiError &&
+            (err.offline || err.status === 502)
+          ) {
+            onBackendOffline?.();
+          }
+        });
     };
 
     return () => {
+      disposed = true;
       es.close();
     };
-  }, [onBackendOffline]);
+  }, [onBackendOffline, onError]);
 
   useEffect(() => {
     if (autoScroll && listRef.current) {
@@ -180,7 +202,7 @@ export function LiveFeedTab({ onBackendOffline }: LiveFeedTabProps) {
                 key={ev.id || `${ev.ts}-${idx}`}
                 className="flex flex-wrap items-start gap-2.5 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60"
               >
-                <span className="shrink-0 text-slate-400 tabular-nums">
+                <span className="shrink-0 text-slate-600 tabular-nums dark:text-slate-300">
                   {ev.ts ? ev.ts.replace("T", " ").slice(0, 19) : "--:--:--"}
                 </span>
                 <span

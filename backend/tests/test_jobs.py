@@ -53,9 +53,17 @@ class FakeDriver:
         self.active_count = 0
         self.max_active = 0
         self.bridge_state = "ready"
+        self.restarted = 0
 
     def get_state(self) -> dict[str, Any]:
         return {"bridge_state": self.bridge_state, "browser_alive": True}
+
+    async def check_health(self) -> str:
+        return self.bridge_state
+
+    async def restart(self) -> None:
+        self.restarted += 1
+        self.bridge_state = "ready"
 
     async def send_prompt(
         self,
@@ -232,7 +240,17 @@ async def test_pause_resume_and_auto_pause_on_challenge() -> None:
         with pytest.raises(BridgePausedError):
             await mgr.submit_and_wait(_make_request("hi"), "ip")
 
-        mgr.resume()
+        # resume() must refuse if driver health is not ready
+        driver.bridge_state = "logged_out"
+        resumed, state = await mgr.resume()
+        assert resumed is False
+        assert state == "logged_out"
+        assert mgr.status()["paused"] is True
+
+        driver.bridge_state = "ready"
+        resumed, state = await mgr.resume()
+        assert resumed is True
+        assert state == "ready"
         assert mgr.status()["paused"] is False
         res = await mgr.submit_and_wait(_make_request("hi"), "ip")
         assert res.reply_text == "ok"
@@ -333,5 +351,117 @@ async def test_log_full_prompts_flag_respected() -> None:
         assert len(log_store.records) == 1
         assert log_store.records[0].full_prompt is not None
         assert "secret prompt text" in log_store.records[0].full_prompt
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_logs_drained_queued_jobs_as_cancelled() -> None:
+    gate = asyncio.Event()
+
+    async def handler(idx: int, prompt: str, new_chat: bool, cancel_check: Any) -> str:
+        await gate.wait()
+        return "done"
+
+    log_store = FakeLogStore()
+    mgr = JobManager(FakeDriver(handler), log_store, FakeRuntimeConfigManager(), max_queue_size=5)
+    await mgr.start()
+    t1 = asyncio.create_task(mgr.submit_and_wait(_make_request("running"), "ip"))
+    await asyncio.sleep(0.02)
+    t2 = asyncio.create_task(mgr.submit_and_wait(_make_request("queued"), "ip"))
+    await asyncio.sleep(0.02)
+
+    await mgr.stop()
+    with pytest.raises(JobCancelledError):
+        await t2
+    gate.set()
+    with pytest.raises((JobCancelledError, asyncio.CancelledError)):
+        await t1
+
+    assert any(
+        r.status == "cancelled" and r.error == "Server shutdown"
+        for r in log_store.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_job_frees_capacity_and_restart_browser() -> None:
+    gate = asyncio.Event()
+
+    async def handler(idx: int, prompt: str, new_chat: bool, cancel_check: Any) -> str:
+        for _ in range(50):
+            if gate.is_set():
+                return "ok"
+            if cancel_check and await cancel_check():
+                raise asyncio.CancelledError("cancelled")
+            await asyncio.sleep(0.02)
+        return "ok"
+
+    driver = FakeDriver(handler)
+    mgr = JobManager(driver, FakeLogStore(), FakeRuntimeConfigManager(), max_queue_size=1)
+    await mgr.start()
+    try:
+        t1 = asyncio.create_task(mgr.submit_and_wait(_make_request("1"), "ip"))
+        await asyncio.sleep(0.02)
+        t2 = asyncio.create_task(mgr.submit_and_wait(_make_request("2"), "ip"))
+        await asyncio.sleep(0.02)
+
+        queued_id = next(iter(mgr._queue_deque)).job_id
+        assert mgr.cancel(queued_id) is True
+        with pytest.raises(JobCancelledError):
+            await t2
+        assert mgr.status()["queue_length"] == 0
+
+        # Slot is freed immediately
+        t3 = asyncio.create_task(mgr.submit_and_wait(_make_request("3"), "ip"))
+        await asyncio.sleep(0.02)
+
+        state = await mgr.restart_browser()
+        assert driver.restarted == 1
+        assert state["bridge_state"] == "ready"
+        with pytest.raises(JobCancelledError):
+            await t3
+        with pytest.raises(JobCancelledError):
+            await t1
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_event_redacts_secrets_and_correction_tokens_counted() -> None:
+    tools = [
+        ToolDef(
+            name="echo",
+            description="Echo",
+            input_schema={
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        )
+    ]
+
+    async def handler(idx: int, prompt: str, new_chat: bool, cancel_check: Any) -> str:
+        if idx == 1:
+            return '@@TOOL_CALL@@{"name": "bad", "input": {}}@@END@@'
+        if idx == 2:
+            return '@@TOOL_CALL@@{"name": "echo", "input": {"text": "ok"}}@@END@@'
+        raise RuntimeError("leaked sk-ant-secret1234567890abcd")
+
+    bus = FakeEventBus()
+    mgr = JobManager(FakeDriver(handler), FakeLogStore(), FakeRuntimeConfigManager(), event_bus=bus)
+    await mgr.start()
+    try:
+        res1 = await mgr.submit_and_wait(_make_request("use echo", tools=tools), "ip")
+        assert res1.stop_reason == "tool_use"
+        # Input tokens must include correction prompt chars as well as original prompt
+        assert res1.tokens_est["input"] > (len("use echo") // 4)
+
+        with pytest.raises(RuntimeError):
+            await mgr.submit_and_wait(_make_request("fail"), "ip")
+        failed_events = [data for ev, data in bus.events if ev == "job_failed"]
+        assert failed_events
+        assert "sk-ant-secret" not in failed_events[-1]["error"]
+        assert "[REDACTED]" in failed_events[-1]["error"]
     finally:
         await mgr.stop()

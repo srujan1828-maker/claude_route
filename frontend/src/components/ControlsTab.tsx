@@ -49,14 +49,32 @@ export function ControlsTab({
 
   // Runtime config form
   const [config, setConfig] = useState<RuntimeConfig | null>(null);
+  const [draftNumbers, setDraftNumbers] = useState<{
+    reply_timeout_seconds: string;
+    reply_stable_seconds: string;
+    max_tool_result_chars: string;
+  }>({
+    reply_timeout_seconds: "180",
+    reply_stable_seconds: "1.5",
+    max_tool_result_chars: "12000",
+  });
   const [configLoading, setConfigLoading] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+
+  const syncDraftFromConfig = (cfg: RuntimeConfig) => {
+    setConfig(cfg);
+    setDraftNumbers({
+      reply_timeout_seconds: String(cfg.reply_timeout_seconds),
+      reply_stable_seconds: String(cfg.reply_stable_seconds),
+      max_tool_result_chars: String(cfg.max_tool_result_chars),
+    });
+  };
 
   const loadConfig = useCallback(async () => {
     setConfigLoading(true);
     try {
       const data = await fetchRuntimeConfig();
-      setConfig(data);
+      syncDraftFromConfig(data);
     } catch (err) {
       onError(err);
     } finally {
@@ -155,14 +173,71 @@ export function ControlsTab({
     }
   };
 
+  const handleNumericChange = (
+    field: "reply_timeout_seconds" | "reply_stable_seconds" | "max_tool_result_chars",
+    raw: string,
+    min: number,
+    max: number
+  ) => {
+    setDraftNumbers((prev) => ({ ...prev, [field]: raw }));
+    if (raw.trim() === "") return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) return;
+    setConfig((prev) => (prev ? { ...prev, [field]: parsed } : prev));
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!config) return;
+
+    const timeoutVal = Number(draftNumbers.reply_timeout_seconds);
+    const stableVal = Number(draftNumbers.reply_stable_seconds);
+    const maxCharsVal = Number(draftNumbers.max_tool_result_chars);
+
+    if (
+      !Number.isFinite(timeoutVal) ||
+      !Number.isInteger(timeoutVal) ||
+      timeoutVal < 10 ||
+      timeoutVal > 900
+    ) {
+      setFeedback({
+        type: "err",
+        text: "Reply Timeout must be an integer between 10 and 900 seconds.",
+      });
+      return;
+    }
+    if (!Number.isFinite(stableVal) || stableVal < 0.2 || stableVal > 30) {
+      setFeedback({
+        type: "err",
+        text: "Reply Stable Window must be between 0.2 and 30 seconds.",
+      });
+      return;
+    }
+    if (
+      !Number.isFinite(maxCharsVal) ||
+      !Number.isInteger(maxCharsVal) ||
+      maxCharsVal < 500 ||
+      maxCharsVal > 200000
+    ) {
+      setFeedback({
+        type: "err",
+        text: "Max Tool Result Chars must be an integer between 500 and 200000.",
+      });
+      return;
+    }
+
+    const payload: RuntimeConfig = {
+      ...config,
+      reply_timeout_seconds: timeoutVal,
+      reply_stable_seconds: stableVal,
+      max_tool_result_chars: maxCharsVal,
+    };
+
     setSavingConfig(true);
     setFeedback(null);
     try {
-      const updated = await updateRuntimeConfig(config);
-      setConfig(updated);
+      const updated = await updateRuntimeConfig(payload);
+      syncDraftFromConfig(updated);
       showOk("Runtime configuration saved.");
     } catch (err) {
       onError(err);
@@ -333,9 +408,9 @@ export function ControlsTab({
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
                 Live Screenshot Viewer
-              </h3>
+              </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {screenshotAt
                   ? `Captured at ${screenshotAt}`
@@ -379,9 +454,9 @@ export function ControlsTab({
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center gap-2">
             <Sliders className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               Runtime Configuration
-            </h3>
+            </h2>
           </div>
 
           {configLoading || !config ? (
@@ -404,12 +479,14 @@ export function ControlsTab({
                     type="number"
                     min={10}
                     max={900}
-                    value={config.reply_timeout_seconds}
+                    value={draftNumbers.reply_timeout_seconds}
                     onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        reply_timeout_seconds: Number(e.target.value),
-                      })
+                      handleNumericChange(
+                        "reply_timeout_seconds",
+                        e.target.value,
+                        10,
+                        900
+                      )
                     }
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   />
@@ -424,12 +501,14 @@ export function ControlsTab({
                     step="0.1"
                     min={0.2}
                     max={30}
-                    value={config.reply_stable_seconds}
+                    value={draftNumbers.reply_stable_seconds}
                     onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        reply_stable_seconds: Number(e.target.value),
-                      })
+                      handleNumericChange(
+                        "reply_stable_seconds",
+                        e.target.value,
+                        0.2,
+                        30
+                      )
                     }
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   />
@@ -465,12 +544,14 @@ export function ControlsTab({
                     min={500}
                     max={200000}
                     step={500}
-                    value={config.max_tool_result_chars}
+                    value={draftNumbers.max_tool_result_chars}
                     onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        max_tool_result_chars: Number(e.target.value),
-                      })
+                      handleNumericChange(
+                        "max_tool_result_chars",
+                        e.target.value,
+                        500,
+                        200000
+                      )
                     }
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   />

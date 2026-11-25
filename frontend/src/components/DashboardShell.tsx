@@ -110,6 +110,12 @@ export function DashboardShell() {
     void loadStats();
   }, [loadStatus, loadStats]);
 
+  useEffect(() => {
+    if (activeTab === "overview" || activeTab === "stats") {
+      void loadStats();
+    }
+  }, [activeTab, loadStats]);
+
   // Periodic polling + offline retry countdown
   useEffect(() => {
     const interval = setInterval(() => {
@@ -134,27 +140,27 @@ export function DashboardShell() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Top Header */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/90">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 sm:gap-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
               <TerminalSquare className="h-5 w-5" aria-hidden="true" />
             </div>
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-slate-900 sm:text-base dark:text-white">
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-bold tracking-tight text-slate-900 sm:text-base dark:text-white">
                 WebChat Bridge
               </h1>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="hidden truncate text-[11px] text-slate-500 sm:block dark:text-slate-400">
                 Anthropic API Proxy &amp; Browser Control
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
             {status && !backendOffline && (
-              <div className="hidden sm:block">
+              <div>
                 <StatusPill
                   bridgeState={status.bridge_state}
                   paused={status.paused}
@@ -239,7 +245,7 @@ export function DashboardShell() {
       )}
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+      <main className="mx-auto w-full min-w-0 max-w-7xl px-4 py-6 sm:px-6">
         {activeTab === "overview" && (
           <OverviewTab
             status={status}
@@ -255,7 +261,10 @@ export function DashboardShell() {
         )}
 
         {activeTab === "live" && (
-          <LiveFeedTab onBackendOffline={() => setBackendOffline(true)} />
+          <LiveFeedTab
+            onBackendOffline={() => setBackendOffline(true)}
+            onError={handleApiError}
+          />
         )}
 
         {activeTab === "requests" && <RequestsTab onError={handleApiError} />}

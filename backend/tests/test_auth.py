@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import socket
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from app.auth import KeyManager
 from app.config import RuntimeConfigManager, Settings, validate_production_secrets
-from app.main import JsonLogFormatter, create_app
+from app.main import JsonLogFormatter, _SecretRedactFilter, create_app
 from app.models import RuntimeConfigPatch, StorageSyncStatus
 
 
@@ -227,6 +231,45 @@ def test_body_size_limit_returns_413(tmp_path: Path) -> None:
         assert body["error"]["type"] == "request_too_large"
 
 
+@pytest.mark.asyncio
+async def test_chunked_body_size_limit_returns_413(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path, MAX_BODY_BYTES=64)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    serve_task = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            await asyncio.sleep(0.02)
+
+        async def _chunked_body():
+            yield b'{"model":"web-bridge","messages":[{"role":"user","content":"'
+            yield b"a" * 128
+            yield b'"}]}'
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            resp = await client.post(
+                "/v1/messages",
+                content=_chunked_body(),
+                headers={
+                    "x-api-key": "agent-test-secret-key-12345",
+                    "content-type": "application/json",
+                },
+            )
+            assert resp.status_code == 413
+            body = resp.json()
+            assert body["type"] == "error"
+            assert body["error"]["type"] == "request_too_large"
+    finally:
+        server.should_exit = True
+        await serve_task
+
+
 def test_cors_strict_scoping(tmp_path: Path) -> None:
     app = _make_test_app(tmp_path, FRONTEND_ORIGIN="https://dash.example.com")
     with TestClient(app) as client:
@@ -284,6 +327,18 @@ def test_rate_limiting_returns_429_anthropic_error(tmp_path: Path) -> None:
         assert body["error"]["type"] == "rate_limit_error"
 
 
+def test_rate_limiting_unrecognized_keys_fallback_to_ip(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path, RATE_LIMIT_AGENT="2/minute")
+    with TestClient(app) as client:
+        r1 = client.get("/v1/models", headers={"x-api-key": "fake-attacker-key-1"})
+        r2 = client.get("/v1/models", headers={"x-api-key": "fake-attacker-key-2"})
+        r3 = client.get("/v1/models", headers={"x-api-key": "fake-attacker-key-3"})
+        assert r1.status_code == 401
+        assert r2.status_code == 401
+        assert r3.status_code == 429
+        assert r3.json()["error"]["type"] == "rate_limit_error"
+
+
 def test_runtime_config_manager_persistence(tmp_path: Path) -> None:
     persist_path = tmp_path / "runtime_config.json"
     settings = Settings(DATA_DIR=tmp_path, REPLY_TIMEOUT_SECONDS=120, LOG_FULL_PROMPTS=False)
@@ -316,3 +371,15 @@ def test_json_log_formatter_redacts_secrets() -> None:
     assert "supersecretvalue123456" not in parsed["message"]
     assert "sk-bridge-secret12345" not in parsed["message"]
     assert "[REDACTED]" in parsed["message"]
+
+
+def test_uvicorn_loggers_have_json_formatter_and_redact_filter(tmp_path: Path) -> None:
+    _make_test_app(tmp_path)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(name)
+        assert uv_logger.handlers
+        assert any(isinstance(h.formatter, JsonLogFormatter) for h in uv_logger.handlers)
+        assert any(
+            any(isinstance(f, _SecretRedactFilter) for f in h.filters)
+            for h in uv_logger.handlers
+        )

@@ -84,16 +84,32 @@ def test_redact_secrets_all_patterns() -> None:
         'OPENAI_API_KEY="supersecret1"\n'
         "DB_PASSWORD='supersecret2'\r\n"
         "SERVICE_TOKEN=plainsecret3\n"
+        "inline config: ADMIN_API_KEY=myinlineSecret999; export AUTH_TOKEN='tok with spaces'\n"
         "APP_ENV=production\n"
     )
     env_out = redact_secrets(env_text)
     assert "supersecret1" not in env_out
     assert "supersecret2" not in env_out
     assert "plainsecret3" not in env_out
+    assert "myinlineSecret999" not in env_out
+    assert "tok with spaces" not in env_out
     assert "OPENAI_API_KEY=[REDACTED]" in env_out
     assert "DB_PASSWORD=[REDACTED]" in env_out
     assert "SERVICE_TOKEN=[REDACTED]" in env_out
+    assert "ADMIN_API_KEY=[REDACTED]" in env_out
+    assert "export AUTH_TOKEN=[REDACTED]" in env_out
     assert "APP_ENV=production" in env_out
+
+    # Lowercase Python/JS code must NOT false-positive, while quoted JSON headers must redact
+    code_sample = 'key = item[0]\npass = True\ntoken = get_val()\n'
+    assert redact_secrets(code_sample) == code_sample
+
+    json_headers = '{"X-API-Key": "json_secret_abc", "Authorization": "Bearer json_bearer_xyz"}'
+    json_out = redact_secrets(json_headers)
+    assert "json_secret_abc" not in json_out
+    assert "json_bearer_xyz" not in json_out
+    assert '"X-API-Key": "[REDACTED]"' in json_out
+    assert '"Authorization": "[REDACTED]"' in json_out
 
 
 def test_redact_none_and_nested_obj() -> None:
@@ -139,7 +155,7 @@ async def test_logstore_append_redacts_preserves_unicode_and_notifies_backend(
                 "input": {"cmd": "echo AKIAIOSFODNN7EXAMPLE"},
             }
         ],
-    )
+    ).model_copy(update={"model": "sk-ant-api03-MODELSECRET9876543210"})
 
     await store.append(rec)
 
@@ -148,6 +164,7 @@ async def test_logstore_append_redacts_preserves_unicode_and_notifies_backend(
     lines = raw.splitlines()
     assert len(lines) == 1
     assert "こんにちは" in lines[0]
+    assert "MODELSECRET9876543210" not in lines[0]
     assert "sk-ant-secretkey123456" not in lines[0]
     assert "sk-1234567890abcdef" not in lines[0]
     assert "xoxb-1234567890-secret" not in lines[0]
@@ -219,19 +236,22 @@ async def test_logstore_query_filter_search_and_pagination(tmp_path: Path) -> No
     page1 = store.query(limit=2)
     assert page1["total"] == 5
     assert [i["id"] for i in page1["items"]] == ["req_5", "req_4"]
-    assert page1["next_cursor"] == "2"
+    assert page1["next_cursor"] == "req_4"
+
+    # Append a new record concurrently before fetching page 2; record ID cursor prevents drift
+    await store.append(_make_record(rec_id="req_6", status="done", last_user_text="concurrent"))
 
     page2 = store.query(limit=2, cursor=page1["next_cursor"])
     assert [i["id"] for i in page2["items"]] == ["req_3", "req_2"]
-    assert page2["next_cursor"] == "4"
+    assert page2["next_cursor"] == "req_2"
 
     page3 = store.query(limit=2, cursor=page2["next_cursor"])
     assert [i["id"] for i in page3["items"]] == ["req_1"]
     assert page3["next_cursor"] is None
 
-    # Record ID cursor also works
-    by_id_cursor = store.query(limit=2, cursor="req_4")
-    assert [i["id"] for i in by_id_cursor["items"]] == ["req_3", "req_2"]
+    # Numeric offset cursor still works as fallback
+    by_offset_cursor = store.query(limit=2, cursor="2")
+    assert [i["id"] for i in by_offset_cursor["items"]] == ["req_4", "req_3"]
 
     # Status filter
     failed_only = store.query(status="failed")
@@ -335,3 +355,20 @@ async def test_logstore_export_formats(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         store.export("csv")  # type: ignore[arg-type]
+
+
+async def test_logstore_export_md_dynamic_fences(tmp_path: Path) -> None:
+    log_path = tmp_path / "bridge_log.jsonl"
+    store = LogStore(log_path)
+
+    await store.append(
+        _make_record(
+            rec_id="req_fence",
+            last_user_text="Here is code:\n```python\nprint('hi')\n```",
+            reply_text="Even four backticks:\n````md\nnested\n````\nDone.",
+        )
+    )
+
+    md_body, _ = store.export("md")
+    assert "````text\nHere is code:\n```python\nprint('hi')\n```\n````" in md_body
+    assert "`````text\nEven four backticks:\n````md\nnested\n````\nDone.\n`````" in md_body

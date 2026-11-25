@@ -84,11 +84,12 @@ async def stream_events(
     """Stream recent and live BridgeEvent records over Server-Sent Events."""
     event_bus: EventBus = request.app.state.event_bus
     keepalive_seconds = float(getattr(request.app.state, "sse_keepalive_seconds", 15.0))
-    queue = event_bus.add_subscriber()
 
     async def event_generator() -> AsyncIterator[str]:
         seen_ids: set[str] = set()
+        queue: asyncio.Queue[BridgeEvent] | None = None
         try:
+            queue = event_bus.add_subscriber()
             if replay:
                 for event in event_bus.recent(limit=20):
                     seen_ids.add(event.id)
@@ -109,7 +110,8 @@ async def stream_events(
         except asyncio.CancelledError:
             raise
         finally:
-            event_bus.remove_subscriber(queue)
+            if queue is not None:
+                event_bus.remove_subscriber(queue)
 
     return StreamingResponse(
         event_generator(),

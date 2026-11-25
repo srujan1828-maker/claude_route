@@ -7,8 +7,9 @@ import contextlib
 import inspect
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -17,6 +18,14 @@ from app.bridge.prompt_builder import BuiltPrompt, build_prompt
 from app.bridge.tool_protocol import build_correction_prompt, parse_reply
 from app.bridge.webchat import BrowserUnavailableError
 from app.models import CurrentJobInfo, LogRecord, MessagesRequest, RequestSummary, RuntimeConfig
+
+try:
+    from app.storage.redaction import redact_secrets
+except ImportError:  # pragma: no cover
+
+    def redact_secrets(text: str | None) -> str:
+        return text or ""
+
 
 logger = logging.getLogger(__name__)
 
@@ -56,15 +65,20 @@ class _QueuedJob:
     queued_at: str
     queued_mono: float
     future: asyncio.Future[JobResult]
-    is_disconnected: Callable[[], Awaitable[bool]] | None = None
     cancelled: bool = False
     logged: bool = False
     built: BuiltPrompt | None = None
-    extra_fields: dict[str, Any] = field(default_factory=dict)
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _consume_future_exception(fut: asyncio.Future[Any]) -> None:
+    """Prevent 'Future exception was never retrieved' warnings on cancelled jobs."""
+    if not fut.cancelled():
+        with contextlib.suppress(BaseException):
+            _ = fut.exception()
 
 
 class JobManager:
@@ -85,9 +99,12 @@ class JobManager:
         self._max_queue_size = max(1, int(max_queue_size))
 
         self._browser_lock = asyncio.Lock()
-        self._queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(maxsize=self._max_queue_size)
+        self._queue_deque: deque[_QueuedJob] = deque()
+        self._queue_cond: asyncio.Condition | None = None
         self._jobs: dict[str, _QueuedJob] = {}
+        self._active_job: _QueuedJob | None = None
         self._worker_task: asyncio.Task[None] | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
 
         self._paused = False
@@ -96,6 +113,17 @@ class JobManager:
         self._current_started_mono: float | None = None
         self._last_successful_reply_at: str | None = None
 
+    def _get_cond(self) -> asyncio.Condition:
+        if self._queue_cond is None:
+            self._queue_cond = asyncio.Condition()
+        return self._queue_cond
+
+    def _track_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _get_runtime_config(self) -> RuntimeConfig:
         if self._runtime_config is None:
             return RuntimeConfig()
@@ -103,11 +131,23 @@ class JobManager:
             return self._runtime_config.get()
         return self._runtime_config
 
+    def _sanitize_event_data(self, data: dict[str, Any] | None) -> dict[str, Any]:
+        if not data:
+            return {}
+        sanitized: dict[str, Any] = {}
+        for key, val in data.items():
+            if isinstance(val, str) and key in {"error", "reason", "message"}:
+                sanitized[key] = redact_secrets(val)
+            else:
+                sanitized[key] = val
+        return sanitized
+
     async def _emit_event(self, event_type: str, data: dict[str, Any] | None = None) -> None:
         if self._event_bus is None:
             return
         try:
-            res = self._event_bus.emit(event_type, data or {})
+            payload = self._sanitize_event_data(data)
+            res = self._event_bus.emit(event_type, payload)
             if inspect.isawaitable(res):
                 await res
         except Exception:
@@ -116,11 +156,9 @@ class JobManager:
     def _schedule_event(self, event_type: str, data: dict[str, Any] | None = None) -> None:
         if self._event_bus is None:
             return
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._emit_event(event_type, data))
-        except RuntimeError:
-            pass
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            self._track_task(self._emit_event(event_type, data))
 
     async def _append_log(self, record: LogRecord) -> None:
         if self._log_store is None:
@@ -177,32 +215,53 @@ class JobManager:
         )
         await self._append_log(record)
 
+    async def _drain_queue(self, reason: str) -> None:
+        """Cancel and finalize all waiting queued jobs."""
+        cond = self._get_cond()
+        async with cond:
+            drained = list(self._queue_deque)
+            self._queue_deque.clear()
+            cond.notify_all()
+
+        for job in drained:
+            job.cancelled = True
+            if not job.future.done():
+                job.future.set_exception(JobCancelledError(reason))
+            self._jobs.pop(job.job_id, None)
+            elapsed = int((time.monotonic() - job.queued_mono) * 1000)
+            await self._finalize_log(
+                job,
+                status="cancelled",
+                latency_ms=elapsed,
+                error=reason,
+            )
+            await self._emit_event("job_cancelled", {"job_id": job.job_id})
+
     async def start(self) -> None:
         """Start the background FIFO worker task."""
         if self._running and self._worker_task is not None and not self._worker_task.done():
             return
         self._running = True
+        self._get_cond()
         self._worker_task = asyncio.create_task(self._worker_loop(), name="webchat-job-worker")
 
     async def stop(self) -> None:
-        """Stop the worker task and cancel any pending jobs."""
+        """Stop the worker task and cancel/log any pending jobs."""
         self._running = False
-        while not self._queue.empty():
-            try:
-                job = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            job.cancelled = True
-            if not job.future.done():
-                job.future.set_exception(JobCancelledError("Job manager shutting down."))
-            self._queue.task_done()
-            self._jobs.pop(job.job_id, None)
+        await self._drain_queue("Server shutdown")
+
+        if self._active_job is not None:
+            self._active_job.cancelled = True
 
         if self._worker_task is not None:
             self._worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+
+        if self._background_tasks:
+            pending = list(self._background_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def pause(self, reason: str = "manual") -> None:
         """Pause the bridge queue so new requests are rejected until resumed."""
@@ -212,13 +271,40 @@ class JobManager:
         if not was_paused:
             self._schedule_event("paused", {"reason": reason})
 
-    def resume(self) -> None:
-        """Resume the bridge queue."""
-        was_paused = self._paused
-        self._paused = False
-        self._pause_reason = None
-        if was_paused:
-            self._schedule_event("resumed", {})
+    async def resume(self) -> tuple[bool, str]:
+        """Check driver health under browser lock and resume only if ready."""
+        async with self._browser_lock:
+            if hasattr(self._driver, "check_health"):
+                state = str(await self._driver.check_health())
+            elif hasattr(self._driver, "get_state"):
+                state = str(self._driver.get_state().get("bridge_state", "ready"))
+            else:
+                state = "ready"
+
+            if state != "ready":
+                self._paused = True
+                self._pause_reason = state
+                return False, state
+
+            was_paused = self._paused
+            self._paused = False
+            self._pause_reason = None
+            if was_paused:
+                await self._emit_event("resumed", {})
+            return True, "ready"
+
+    async def restart_browser(self) -> dict[str, Any]:
+        """Cancel pending/active jobs, restart the browser under lock, and return driver state."""
+        await self._drain_queue("Browser restarting")
+        if self._active_job is not None:
+            self._active_job.cancelled = True
+
+        async with self._browser_lock:
+            if hasattr(self._driver, "restart"):
+                await self._driver.restart()
+            if hasattr(self._driver, "get_state"):
+                return dict(self._driver.get_state())
+            return {}
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a queued or currently running job by ID."""
@@ -227,7 +313,28 @@ class JobManager:
             return False
         if job.cancelled:
             return True
+
         job.cancelled = True
+        if job in self._queue_deque:
+            with contextlib.suppress(ValueError):
+                self._queue_deque.remove(job)
+            self._jobs.pop(job_id, None)
+            if not job.future.done():
+                job.future.set_exception(JobCancelledError(f"Job {job_id} was cancelled."))
+            elapsed = int((time.monotonic() - job.queued_mono) * 1000)
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self._track_task(
+                    self._finalize_log(
+                        job,
+                        status="cancelled",
+                        latency_ms=elapsed,
+                        error="Cancelled while queued",
+                    )
+                )
+                self._track_task(self._emit_event("job_cancelled", {"job_id": job_id}))
+            return True
+
         if not job.future.done():
             job.future.set_exception(JobCancelledError(f"Job {job_id} was cancelled."))
         return True
@@ -246,7 +353,7 @@ class JobManager:
             ).model_dump()
 
         return {
-            "queue_length": self._queue.qsize(),
+            "queue_length": len(self._queue_deque),
             "current_job": current_dict,
             "paused": self._paused,
             "pause_reason": self._pause_reason,
@@ -276,27 +383,31 @@ class JobManager:
 
         loop = asyncio.get_running_loop()
         job_id = f"job_{uuid4().hex[:12]}"
+        future = loop.create_future()
+        future.add_done_callback(_consume_future_exception)
         job = _QueuedJob(
             job_id=job_id,
             request=request,
             client_ip_hash=client_ip_hash,
             queued_at=_utc_now_iso(),
             queued_mono=time.monotonic(),
-            future=loop.create_future(),
-            is_disconnected=is_disconnected,
+            future=future,
         )
 
-        try:
-            self._queue.put_nowait(job)
-        except asyncio.QueueFull as exc:
-            raise QueueOverloadedError(
-                f"Job queue is full (max_queue_size={self._max_queue_size})."
-            ) from exc
+        cond = self._get_cond()
+        async with cond:
+            if len(self._queue_deque) >= self._max_queue_size:
+                raise QueueOverloadedError(
+                    f"Job queue is full (max_queue_size={self._max_queue_size})."
+                )
+            self._queue_deque.append(job)
+            self._jobs[job_id] = job
+            queue_len = len(self._queue_deque)
+            cond.notify()
 
-        self._jobs[job_id] = job
         await self._emit_event(
             "job_queued",
-            {"job_id": job_id, "queue_length": self._queue.qsize()},
+            {"job_id": job_id, "queue_length": queue_len},
         )
 
         disconnect_task: asyncio.Task[None] | None = None
@@ -327,10 +438,21 @@ class JobManager:
 
     enqueue_and_wait = submit_and_wait
 
+    async def _pop_next_job(self) -> _QueuedJob | None:
+        cond = self._get_cond()
+        async with cond:
+            while self._running and not self._queue_deque:
+                await cond.wait()
+            if not self._running:
+                return None
+            return self._queue_deque.popleft()
+
     async def _worker_loop(self) -> None:
         """Process queued jobs strictly sequentially under the single browser lock."""
         while self._running:
-            job = await self._queue.get()
+            job = await self._pop_next_job()
+            if job is None:
+                break
             try:
                 if job.cancelled:
                     elapsed = int((time.monotonic() - job.queued_mono) * 1000)
@@ -359,7 +481,11 @@ class JobManager:
                     continue
 
                 async with self._browser_lock:
-                    await self._execute_job(job)
+                    self._active_job = job
+                    try:
+                        await self._execute_job(job)
+                    finally:
+                        self._active_job = None
             except asyncio.CancelledError:
                 if not job.future.done():
                     job.future.set_exception(JobCancelledError("Worker stopped."))
@@ -372,7 +498,6 @@ class JobManager:
                 self._current_job = None
                 self._current_started_mono = None
                 self._jobs.pop(job.job_id, None)
-                self._queue.task_done()
 
     async def _execute_job(self, job: _QueuedJob) -> None:
         started_mono = time.monotonic()
@@ -394,18 +519,10 @@ class JobManager:
         built = build_prompt(job.request, max_tool_result_chars=cfg.max_tool_result_chars)
         job.built = built
         new_chat = cfg.conversation_mode == "new_chat"
+        total_input_chars = len(built.prompt_text)
 
         async def _cancel_check() -> bool:
-            if job.cancelled:
-                return True
-            if job.is_disconnected is not None:
-                try:
-                    if await job.is_disconnected():
-                        job.cancelled = True
-                        return True
-                except Exception:
-                    return False
-            return False
+            return job.cancelled
 
         try:
             if await _cancel_check():
@@ -424,6 +541,7 @@ class JobManager:
                 correction_prompt = build_correction_prompt(
                     parsed.validation_errors, job.request.tools
                 )
+                total_input_chars += len(correction_prompt)
                 retry_reply = await self._driver.send_prompt(
                     correction_prompt,
                     new_chat=False,
@@ -436,14 +554,13 @@ class JobManager:
                 if not retry_parsed.validation_errors:
                     parsed = retry_parsed
                 else:
-                    # Fallback to plain text on 2nd invalid attempt
                     parsed.content_blocks = [{"type": "text", "text": retry_reply}]
                     parsed.tool_calls = []
                     parsed.stop_reason = "end_turn"
 
             latency_ms = int((time.monotonic() - started_mono) * 1000)
             tokens_est = {
-                "input": max(1, len(built.prompt_text) // 4),
+                "input": max(1, total_input_chars // 4),
                 "output": max(1, len(raw_reply) // 4),
             }
             self._last_successful_reply_at = _utc_now_iso()

@@ -18,15 +18,30 @@ _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
 )
 
-_HEADER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"']+", re.IGNORECASE),
-    re.compile(r"(x-api-key\s*:\s*)[^\s\"']+", re.IGNORECASE),
-    re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{16,}", re.IGNORECASE),
+_HEADER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r'("(?:x-api-key|authorization)"\s*:\s*)"[^"]+"', re.IGNORECASE),
+        rf'\1"{REDACTED}"',
+    ),
+    (
+        re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"']+", re.IGNORECASE),
+        rf"\1{REDACTED}",
+    ),
+    (
+        re.compile(r"(x-api-key\s*:\s*)[^\s\"']+", re.IGNORECASE),
+        rf"\1{REDACTED}",
+    ),
+    (
+        re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{16,}", re.IGNORECASE),
+        rf"\1{REDACTED}",
+    ),
 )
 
 _ENV_ASSIGNMENT_PATTERN = re.compile(
-    r"^([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*\s*=\s*)([^\r\n]+)\r?$",
-    re.IGNORECASE | re.MULTILINE,
+    r"(?:^|(?<=[\s;|&]))"
+    r"((?:export\s+)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*\s*=\s*)"
+    r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s"\'\r\n]+)',
+    re.MULTILINE,
 )
 
 
@@ -36,8 +51,8 @@ def redact_secrets(text: str | None) -> str:
         return ""
 
     result = text
-    for pattern in _HEADER_PATTERNS:
-        result = pattern.sub(rf"\1{REDACTED}", result)
+    for pattern, replacement in _HEADER_PATTERNS:
+        result = pattern.sub(replacement, result)
     for pattern in _TOKEN_PATTERNS:
         result = pattern.sub(REDACTED, result)
     result = _ENV_ASSIGNMENT_PATTERN.sub(rf"\1{REDACTED}", result)

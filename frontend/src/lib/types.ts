@@ -84,8 +84,7 @@ export interface PaginatedRequests {
 export interface TimeBucketStat {
   bucket: string;
   count: number;
-  errors?: number;
-  avg_latency_ms?: number;
+  errors: number;
 }
 
 export interface ToolCountStat {
@@ -95,21 +94,19 @@ export interface ToolCountStat {
 
 export interface StatsResponse {
   total_requests: number;
-  success_count?: number;
-  failed_count?: number;
-  cancelled_count?: number;
+  success_count: number;
+  failed_count: number;
+  cancelled_count: number;
   success_rate: number;
   avg_latency_ms: number;
   p95_latency_ms: number;
-  total_tokens_est:
-    | number
-    | {
-        input: number;
-        output: number;
-      };
+  total_tokens_est: {
+    input: number;
+    output: number;
+  };
   hourly: TimeBucketStat[];
   daily: TimeBucketStat[];
-  tool_counts: Record<string, number> | ToolCountStat[];
+  tool_counts: ToolCountStat[];
 }
 
 export interface RuntimeConfig {
@@ -132,8 +129,6 @@ export interface ConnectionInfo {
   model: string;
   env_lines: string;
   curl_example: string;
-  agent_api_key?: string;
-  agent_key_masked?: string;
 }
 
 export interface TestConnectionResult {

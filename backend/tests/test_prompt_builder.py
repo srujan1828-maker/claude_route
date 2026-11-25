@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+from pydantic import ValidationError
+
 from app.bridge.prompt_builder import BuiltPrompt, build_prompt
 from app.models import CountTokensRequest, MessageInput, MessagesRequest, ToolDef
 
@@ -154,3 +157,10 @@ def test_build_prompt_does_not_truncate_under_limit_and_handles_count_tokens_req
     assert built.n_messages == 1
     assert built.last_user_text == "Short prompt"
     assert "Short prompt" in built.prompt_text
+
+
+def test_empty_messages_rejected_by_request_models() -> None:
+    with pytest.raises(ValidationError):
+        MessagesRequest(messages=[])
+    with pytest.raises(ValidationError):
+        CountTokensRequest(messages=[])

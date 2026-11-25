@@ -34,28 +34,18 @@ export function StatsTab({ stats, loading, onRefresh }: StatsTabProps) {
           : item.bucket,
       count: item.count,
       errors: item.errors ?? 0,
-      avg_latency_ms: item.avg_latency_ms ?? Math.round(stats.avg_latency_ms),
     }));
   }, [stats, granularity]);
 
   const topTools = useMemo(() => {
     if (!stats?.tool_counts) return [];
-    if (Array.isArray(stats.tool_counts)) {
-      return [...stats.tool_counts]
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 10);
-    }
-    return Object.entries(stats.tool_counts)
-      .map(([name, count]) => ({ name, count }))
+    return [...stats.tool_counts]
       .sort((a, b) => b.count - a.count)
       .slice(0, 10);
   }, [stats]);
 
   const tokenSummary = useMemo(() => {
     if (!stats) return { input: 0, output: 0, total: 0 };
-    if (typeof stats.total_tokens_est === "number") {
-      return { input: 0, output: 0, total: stats.total_tokens_est };
-    }
     const input = stats.total_tokens_est?.input ?? 0;
     const output = stats.total_tokens_est?.output ?? 0;
     return { input, output, total: input + output };
@@ -158,9 +148,9 @@ export function StatsTab({ stats, loading, onRefresh }: StatsTabProps) {
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <BarChart3 className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               Requests & Errors Over Time
-            </h3>
+            </h2>
           </div>
           <div className="flex items-center gap-2">
             <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
@@ -270,9 +260,9 @@ export function StatsTab({ stats, loading, onRefresh }: StatsTabProps) {
       {/* Latency Comparison & Top Tools */}
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <h3 className="mb-4 text-sm font-semibold text-slate-900 dark:text-white">
+          <h2 className="mb-4 text-sm font-semibold text-slate-900 dark:text-white">
             Latency Summary (ms)
-          </h3>
+          </h2>
           <div className="h-56 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
@@ -320,9 +310,9 @@ export function StatsTab({ stats, loading, onRefresh }: StatsTabProps) {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <h3 className="mb-4 text-sm font-semibold text-slate-900 dark:text-white">
+          <h2 className="mb-4 text-sm font-semibold text-slate-900 dark:text-white">
             Top Tool Calls
-          </h3>
+          </h2>
           {topTools.length === 0 ? (
             <div className="flex h-56 items-center justify-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
               No tool calls recorded yet.

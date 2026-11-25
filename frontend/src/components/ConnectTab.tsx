@@ -101,10 +101,10 @@ export function ConnectTab({ onError }: ConnectTabProps) {
   const envLines =
     info?.env_lines ||
     [
-      `export ANTHROPIC_BASE_URL="${baseUrl}"`,
-      `export ANTHROPIC_AUTH_TOKEN="${rotatedKey || "<YOUR_AGENT_API_KEY>"}"`,
-      `export ANTHROPIC_MODEL="${model}"`,
-      `export ANTHROPIC_SMALL_FAST_MODEL="${model}"`,
+      `ANTHROPIC_BASE_URL=${baseUrl}`,
+      `ANTHROPIC_AUTH_TOKEN=${rotatedKey || "<YOUR_AGENT_API_KEY>"}`,
+      `ANTHROPIC_MODEL=${model}`,
+      `ANTHROPIC_SMALL_FAST_MODEL=${model}`,
     ].join("\n");
 
   const curlSnippet =
@@ -288,9 +288,9 @@ export function ConnectTab({ onError }: ConnectTabProps) {
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-indigo-500" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               Claude Code Environment Lines
-            </h3>
+            </h2>
           </div>
           <button
             type="button"
@@ -318,9 +318,9 @@ export function ConnectTab({ onError }: ConnectTabProps) {
       {/* curl Test Snippet */}
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
             cURL Verification Snippet
-          </h3>
+          </h2>
           <button
             type="button"
             onClick={() => void copyText("curl_snippet", curlSnippet)}

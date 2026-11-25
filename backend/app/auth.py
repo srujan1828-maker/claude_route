@@ -91,6 +91,14 @@ class KeyManager:
             return False
         return hmac.compare_digest(candidate.encode("utf-8"), active.encode("utf-8"))
 
+    def verify_agent_key(self, candidate: str) -> str:
+        """Return 'ok' if candidate matches active agent key, else 'invalid'."""
+        return "ok" if self.matches_agent_key(candidate) else "invalid"
+
+    def verify_admin_key(self, candidate: str) -> str:
+        """Return 'ok' if candidate matches configured admin key, else 'invalid'."""
+        return "ok" if self.matches_admin_key(candidate) else "invalid"
+
     def rotate_agent_key(self) -> str:
         """Generate a new agent key, persist atomically with 0600 mode, and activate it."""
         new_key = "sk-bridge-" + secrets.token_urlsafe(24)

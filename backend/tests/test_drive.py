@@ -333,3 +333,104 @@ async def test_s3_backend_and_factory(tmp_path: Path) -> None:
     s3_b = create_storage_backend(s3_cfg, log_path)
     assert isinstance(s3_b, S3StorageBackend)
     await s3_b.shutdown()
+
+
+async def test_drive_sync_now_and_shutdown_do_not_cancel_inflight_upload(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "bridge_log.jsonl"
+    log_path.write_bytes(b'{"id":"inflight"}\n')
+
+    upload_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    cancelled_in_flight = False
+    patch_calls = 0
+
+    backend = DriveStorageBackend(
+        file_path=log_path,
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+        file_id="fid_inflight",
+        debounce_seconds=0.02,
+        backoff_base=0.005,
+    )
+
+    async def slow_upload(payload: bytes, timeout_seconds: float | None = None) -> None:
+        nonlocal cancelled_in_flight, patch_calls
+        patch_calls += 1
+        if patch_calls == 1:
+            upload_started.set()
+            try:
+                await allow_finish.wait()
+            except asyncio.CancelledError:
+                cancelled_in_flight = True
+                raise
+
+    with patch.object(backend, "_upload_once", side_effect=slow_upload):
+        backend.notify_dirty()
+        await asyncio.wait_for(upload_started.wait(), timeout=1.0)
+
+        # Calling sync_now() while first upload is mid-flight must NOT cancel it
+        sync_task = asyncio.create_task(backend.sync_now())
+        await asyncio.sleep(0.02)
+        assert not cancelled_in_flight
+
+        allow_finish.set()
+        st = await sync_task
+        assert st.last_sync_status == "ok"
+        assert not cancelled_in_flight
+        await backend.shutdown()
+
+
+async def test_drive_shutdown_single_attempt_closes_owned_client_and_post_shutdown_sync(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "bridge_log.jsonl"
+    log_path.write_bytes(b'{"id":"shutdown_bound"}\n')
+
+    patch_attempts = 0
+    seen_timeouts: list[float | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal patch_attempts
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "tok_sd", "expires_in": 3600})
+        if request.method == "PATCH":
+            patch_attempts += 1
+            seen_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+            if patch_attempts == 1:
+                return httpx.Response(500, text="transient")
+            return httpx.Response(200, json={"id": "fid_sd"})
+        return httpx.Response(404)
+
+    backend = DriveStorageBackend(
+        file_path=log_path,
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+        file_id="fid_sd",
+        debounce_seconds=30.0,
+        max_retries=3,
+        backoff_base=0.005,
+    )
+    # Inject MockTransport on owned client
+    backend._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    backend._owns_client = True
+
+    backend.notify_dirty()
+    await backend.shutdown()
+
+    # Shutdown flush is single-attempt (no 3x retries) with 5s timeout, and closes owned client
+    assert patch_attempts == 1
+    assert seen_timeouts == [5.0]
+    assert backend._closed is True
+    assert backend._client is None
+    assert backend.status().last_sync_status == "error"
+
+    # Calling sync_now() after shutdown uses a temporary client (no leak) and succeeds
+    temp_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with patch("app.storage.drive.httpx.AsyncClient", return_value=temp_client):
+        st = await backend.sync_now()
+        assert st.last_sync_status == "ok"
+        assert temp_client.is_closed is True

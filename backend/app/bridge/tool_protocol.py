@@ -15,7 +15,8 @@ from app.models import ToolDef
 _TOOL_START = "@@TOOL_CALL@@"
 _TOOL_END = "@@END@@"
 _TOOL_BLOCK_RE = re.compile(r"@@TOOL_CALL@@(.*?)@@END@@", re.DOTALL)
-_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,})[^`]*$")
+_BACKTICK_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,})[^`]*$")
+_TILDE_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(~{3,}).*$")
 _INLINE_TRIPLE_BACKTICK_RE = re.compile(r"```[^\n`]*?```")
 
 
@@ -30,26 +31,34 @@ class ParsedReply:
 
 
 def _find_fenced_spans(text: str) -> list[tuple[int, int]]:
-    """Return character offset spans [start, end) enclosed in triple-backtick code fences."""
+    """Return character offset spans [start, end) enclosed in CommonMark fenced code blocks."""
     spans: list[tuple[int, int]] = []
     offset = 0
     in_fence = False
+    fence_char = ""
     fence_len = 0
     fence_start = 0
 
     for line in text.splitlines(keepends=True):
         stripped_line = line.rstrip("\r\n")
         if not in_fence:
-            m = _FENCE_OPEN_RE.match(stripped_line)
+            m = _BACKTICK_FENCE_OPEN_RE.match(stripped_line) or _TILDE_FENCE_OPEN_RE.match(
+                stripped_line
+            )
             if m:
                 in_fence = True
+                fence_char = m.group(1)[0]
                 fence_len = len(m.group(1))
                 fence_start = offset
         else:
-            close_m = re.match(rf"^[ \t]{{0,3}}`{{{fence_len},}}[ \t]*$", stripped_line)
+            close_m = re.match(
+                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
+                stripped_line,
+            )
             if close_m:
                 spans.append((fence_start, offset + len(line)))
                 in_fence = False
+                fence_char = ""
                 fence_len = 0
         offset += len(line)
 

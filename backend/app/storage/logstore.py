@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import os
+import re
+import threading
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +52,13 @@ def _matches_query(record: LogRecord, needle: str) -> bool:
     return False
 
 
+def _markdown_fence(text: str, lang: str = "") -> str:
+    """Wrap text in a backtick fence longer than any consecutive backtick run in text."""
+    max_run = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(4, max_run + 1)
+    return f"{fence}{lang}\n{text}\n{fence}"
+
+
 class LogStore:
     """Append-only JSONL log store with redaction, querying, aggregation, and export."""
 
@@ -61,6 +70,7 @@ class LogStore:
         self.log_path = Path(log_path)
         self._storage_backend = storage_backend
         self._lock = asyncio.Lock()
+        self._file_lock = threading.Lock()
 
     def set_storage_backend(self, backend: StorageBackend) -> None:
         """Attach or replace the storage synchronization backend."""
@@ -73,6 +83,7 @@ class LogStore:
         )
         return record.model_copy(
             update={
+                "model": redact_secrets(record.model),
                 "request": redacted_request,
                 "full_prompt": (
                     redact_secrets(record.full_prompt)
@@ -84,6 +95,14 @@ class LogStore:
                 "tool_calls": redact_obj(record.tool_calls),
             }
         )
+
+    def _append_line_sync(self, line: str) -> None:
+        with self._file_lock:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
 
     async def append(self, record: LogRecord) -> None:
         """Redact sensitive data and atomically append one compact JSON line."""
@@ -98,11 +117,7 @@ class LogStore:
         )
 
         async with self._lock:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
+            await asyncio.to_thread(self._append_line_sync, line)
 
         if self._storage_backend is not None:
             try:
@@ -112,25 +127,26 @@ class LogStore:
 
     def _read_records(self) -> list[LogRecord]:
         """Read all valid LogRecords in file order, skipping malformed lines."""
-        if not self.log_path.exists():
-            return []
+        with self._file_lock:
+            if not self.log_path.exists():
+                return []
 
-        records: list[LogRecord] = []
-        with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    records.append(LogRecord.model_validate_json(stripped))
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping malformed log line %d in %s: %s",
-                        line_no,
-                        self.log_path,
-                        exc,
-                    )
-        return records
+            records: list[LogRecord] = []
+            with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        records.append(LogRecord.model_validate_json(stripped))
+                    except Exception as exc:
+                        logger.warning(
+                            "Skipping malformed log line %d in %s: %s",
+                            line_no,
+                            self.log_path,
+                            exc,
+                        )
+            return records
 
     def query(
         self,
@@ -153,18 +169,20 @@ class LogStore:
         total = len(records)
         offset = 0
         if cursor:
-            if cursor.isdigit():
+            match_idx = next(
+                (idx for idx, rec in enumerate(records) if rec.id == cursor),
+                None,
+            )
+            if match_idx is not None:
+                offset = match_idx + 1
+            elif cursor.isdigit():
                 offset = int(cursor)
             else:
-                match_idx = next(
-                    (idx for idx, rec in enumerate(records) if rec.id == cursor),
-                    None,
-                )
-                offset = (match_idx + 1) if match_idx is not None else total
+                offset = total
 
         page = records[offset : offset + bounded_limit]
-        next_offset = offset + len(page)
-        next_cursor = str(next_offset) if next_offset < total else None
+        has_more = (offset + len(page)) < total
+        next_cursor = page[-1].id if (has_more and page) else None
 
         return {
             "items": [r.model_dump(mode="json") for r in page],
@@ -292,19 +310,22 @@ class LogStore:
                     parts.append("")
                     parts.append("**User Request:**")
                     parts.append("")
-                    parts.append(f"```text\n{rec.request.last_user_text}\n```")
+                    parts.append(_markdown_fence(rec.request.last_user_text, "text"))
                 if rec.tool_calls:
                     parts.append("")
                     parts.append("**Tool Calls:**")
                     parts.append("")
                     parts.append(
-                        f"```json\n{json.dumps(rec.tool_calls, ensure_ascii=False, indent=2)}\n```"
+                        _markdown_fence(
+                            json.dumps(rec.tool_calls, ensure_ascii=False, indent=2),
+                            "json",
+                        )
                     )
                 if rec.reply_text:
                     parts.append("")
                     parts.append("**Assistant Reply:**")
                     parts.append("")
-                    parts.append(f"```text\n{rec.reply_text}\n```")
+                    parts.append(_markdown_fence(rec.reply_text, "text"))
                 if rec.error:
                     parts.append("")
                     parts.append(f"**Error:** `{rec.error}`")

@@ -90,6 +90,41 @@ async def test_get_models() -> None:
 
 
 @pytest.mark.asyncio
+async def test_retrieve_model_by_id() -> None:
+    app = _make_test_app(AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        ok_resp = await client.get("/v1/models/web-bridge")
+        missing_resp = await client.get("/v1/models/nonexistent-model")
+
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {
+        "id": "web-bridge",
+        "type": "model",
+        "display_name": "WebChat Bridge",
+        "created_at": "2025-01-01T00:00:00Z",
+    }
+    assert missing_resp.status_code == 404
+    assert missing_resp.json()["type"] == "error"
+    assert missing_resp.json()["error"]["type"] == "not_found_error"
+
+
+@pytest.mark.asyncio
+async def test_empty_messages_rejected() -> None:
+    app = _make_test_app(AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r1 = await client.post("/v1/messages", json={"model": "web-bridge", "messages": []})
+        r2 = await client.post(
+            "/v1/messages/count_tokens", json={"model": "web-bridge", "messages": []}
+        )
+    assert r1.status_code == 422
+    assert r2.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_count_tokens() -> None:
     app = _make_test_app(AsyncMock())
     payload = {
