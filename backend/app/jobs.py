@@ -189,7 +189,11 @@ class JobManager:
         cfg = self._get_runtime_config()
         built = job.built
         if built is None:
-            built = build_prompt(job.request, max_tool_result_chars=cfg.max_tool_result_chars)
+            built = build_prompt(
+                job.request,
+                max_tool_result_chars=cfg.max_tool_result_chars,
+                max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
+            )
             job.built = built
 
         record = LogRecord(
@@ -525,7 +529,11 @@ class JobManager:
         )
 
         cfg = self._get_runtime_config()
-        built = build_prompt(job.request, max_tool_result_chars=cfg.max_tool_result_chars)
+        built = build_prompt(
+            job.request,
+            max_tool_result_chars=cfg.max_tool_result_chars,
+            max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
+        )
         job.built = built
         new_chat = cfg.conversation_mode == "new_chat"
         total_input_chars = len(built.prompt_text)
@@ -544,6 +552,25 @@ class JobManager:
                 stable_s=cfg.reply_stable_seconds,
                 cancel_check=_cancel_check,
             )
+
+            if not raw_reply.strip():
+                if await _cancel_check():
+                    raise asyncio.CancelledError("Job cancelled before empty-reply retry.")
+                logger.warning("Job %s received empty reply; retrying once", job.job_id)
+                await asyncio.sleep(0.25)
+                total_input_chars += len(built.prompt_text)
+                raw_reply = await self._driver.send_prompt(
+                    built.prompt_text,
+                    new_chat=True,
+                    timeout_s=cfg.reply_timeout_seconds,
+                    stable_s=cfg.reply_stable_seconds,
+                    cancel_check=_cancel_check,
+                )
+                if not raw_reply.strip():
+                    raise BrowserUnavailableError(
+                        "Webchat returned an empty reply after retry.",
+                        bridge_state="ready",
+                    )
 
             parsed = parse_reply(raw_reply, job.request.tools)
             if parsed.validation_errors:

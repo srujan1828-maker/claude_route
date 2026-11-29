@@ -252,6 +252,16 @@ class ExtensionBridgeDriver:
                 fut.set_result((state, url, err_str))
             return
 
+        if msg_type == "prompt_progress":
+            logger.debug(
+                "Extension prompt progress job=%s elapsed=%sms text_len=%s saw_stop=%s",
+                payload.get("job_id"),
+                payload.get("elapsed_ms"),
+                payload.get("text_len"),
+                payload.get("saw_stop"),
+            )
+            return
+
         if msg_type == "prompt_result":
             job_id = str(payload.get("job_id", ""))
             fut = self._pending_jobs.pop(job_id, None)

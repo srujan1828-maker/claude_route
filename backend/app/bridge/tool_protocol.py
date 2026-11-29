@@ -14,7 +14,8 @@ from app.models import ToolDef
 
 _TOOL_START = "@@TOOL_CALL@@"
 _TOOL_END = "@@END@@"
-_TOOL_BLOCK_RE = re.compile(r"@@TOOL_CALL@@(.*?)@@END@@", re.DOTALL)
+_FIELD_MARKER_RE = re.compile(r"@@FIELD[ \t]+([A-Za-z0-9_.-]+)[ \t]*@@")
+_FENCE_UNWRAP_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n(.*)$", re.DOTALL)
 _BACKTICK_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,})[^`]*$")
 _TILDE_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(~{3,}).*$")
 _INLINE_TRIPLE_BACKTICK_RE = re.compile(r"```[^\n`]*?```")
@@ -80,13 +81,111 @@ def _is_inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
     return any(start <= pos < end for start, end in spans)
 
 
+def _unwrap_field_value(raw_value: str) -> str:
+    """Extract raw field value, unwrapping a surrounding markdown fence if present."""
+    stripped = raw_value.strip()
+    m = _FENCE_UNWRAP_OPEN_RE.match(stripped)
+    if not m:
+        return stripped
+    fence_seq = m.group(1)
+    fence_char = fence_seq[0]
+    fence_len = len(fence_seq)
+    rest = m.group(2)
+    lines = rest.splitlines(keepends=True)
+    if not lines:
+        return stripped
+    last_line_stripped = lines[-1].rstrip("\r\n")
+    close_pat = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+    if re.match(close_pat, last_line_stripped):
+        inner = "".join(lines[:-1])
+        if inner.endswith("\r\n"):
+            inner = inner[:-2]
+        elif inner.endswith("\n"):
+            inner = inner[:-1]
+        return inner
+    return stripped
+
+
+def _split_body_fields(
+    raw_body: str,
+    body_offset: int,
+    fenced_spans: list[tuple[int, int]],
+) -> tuple[str, dict[str, str]]:
+    """Split a tool block body into JSON header and optional @@FIELD name@@ sections."""
+    field_matches = [
+        m
+        for m in _FIELD_MARKER_RE.finditer(raw_body)
+        if not _is_inside_spans(body_offset + m.start(), fenced_spans)
+    ]
+    if not field_matches:
+        return raw_body, {}
+
+    json_part = raw_body[: field_matches[0].start()]
+    fields: dict[str, str] = {}
+    for idx, m in enumerate(field_matches):
+        key = m.group(1)
+        val_start = m.end()
+        val_end = field_matches[idx + 1].start() if idx + 1 < len(field_matches) else len(raw_body)
+        fields[key] = _unwrap_field_value(raw_body[val_start:val_end])
+    return json_part, fields
+
+
+def _scan_tool_blocks(
+    raw_text: str,
+    fenced_spans: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int, str]], int]:
+    """Find top-level @@TOOL_CALL@@...@@END@@ blocks outside fenced spans.
+
+    Returns (blocks, unclosed_count), where each block is (start, end, inner_body).
+    """
+    starts = [
+        m.start()
+        for m in re.finditer(re.escape(_TOOL_START), raw_text)
+        if not _is_inside_spans(m.start(), fenced_spans)
+    ]
+    ends = [
+        m.start()
+        for m in re.finditer(re.escape(_TOOL_END), raw_text)
+        if not _is_inside_spans(m.start(), fenced_spans)
+    ]
+
+    blocks: list[tuple[int, int, str]] = []
+    unclosed = 0
+    end_idx = 0
+    min_pos = 0
+
+    for i, s_pos in enumerate(starts):
+        if s_pos < min_pos:
+            continue
+        next_start = starts[i + 1] if i + 1 < len(starts) else len(raw_text)
+        while end_idx < len(ends) and ends[end_idx] < s_pos + len(_TOOL_START):
+            end_idx += 1
+        if end_idx < len(ends) and ends[end_idx] < next_start:
+            e_pos = ends[end_idx]
+            end_idx += 1
+            body = raw_text[s_pos + len(_TOOL_START) : e_pos]
+            blocks.append((s_pos, e_pos + len(_TOOL_END), body))
+            min_pos = e_pos + len(_TOOL_END)
+        else:
+            unclosed += 1
+            min_pos = s_pos + len(_TOOL_START)
+
+    return blocks, unclosed
+
+
 def _validate_tool_payload(
-    raw_json: str,
+    raw_body: str,
     call_index: int,
     tool_map: dict[str, ToolDef],
+    *,
+    body_offset: int = 0,
+    fenced_spans: list[tuple[int, int]] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Parse and validate a single tool call JSON payload against declared tools."""
-    payload_str = raw_json.strip()
+    """Parse and validate a single tool call payload (JSON + optional @@FIELD@@ sections)."""
+    json_raw, extra_fields = _split_body_fields(
+        raw_body, body_offset, fenced_spans or []
+    )
+    payload_str = json_raw.strip()
     try:
         parsed = json.loads(payload_str)
     except json.JSONDecodeError as exc:
@@ -118,6 +217,9 @@ def _validate_tool_payload(
     else:
         tool_input = {}
 
+    if extra_fields:
+        tool_input = {**tool_input, **extra_fields}
+
     try:
         jsonschema.validate(instance=tool_input, schema=tool_def.input_schema)
     except jsonschema.ValidationError as exc:
@@ -144,7 +246,7 @@ def parse_reply(raw_text: str, tools: list[ToolDef] | None) -> ParsedReply:
 
     If `tools` is empty or None, all `@@TOOL_CALL@@...@@END@@` markers are treated as
     plain text (defense against prompt/tool-call injection).
-    Markers inside markdown triple-backtick code fences are also treated as plain text.
+    Markers inside markdown fenced code blocks at the top level are also treated as plain text.
     """
     if not tools:
         return ParsedReply(
@@ -156,53 +258,38 @@ def parse_reply(raw_text: str, tools: list[ToolDef] | None) -> ParsedReply:
 
     tool_map: dict[str, ToolDef] = {t.name: t for t in tools}
     fenced_spans = _find_fenced_spans(raw_text)
-
-    matches = [
-        m
-        for m in _TOOL_BLOCK_RE.finditer(raw_text)
-        if not _is_inside_spans(m.start(), fenced_spans)
-    ]
+    blocks, unclosed_count = _scan_tool_blocks(raw_text, fenced_spans)
 
     content_blocks: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
     validation_errors: list[str] = []
 
     cursor = 0
-    for idx, match in enumerate(matches, start=1):
-        prose = raw_text[cursor : match.start()]
+    for idx, (block_start, block_end, inner_body) in enumerate(blocks, start=1):
+        prose = raw_text[cursor:block_start]
         if prose.strip():
             content_blocks.append({"type": "text", "text": prose.strip()})
 
-        tool_block, err = _validate_tool_payload(match.group(1), idx, tool_map)
+        tool_block, err = _validate_tool_payload(
+            inner_body,
+            idx,
+            tool_map,
+            body_offset=block_start + len(_TOOL_START),
+            fenced_spans=fenced_spans,
+        )
         if err is not None:
             validation_errors.append(err)
-            content_blocks.append({"type": "text", "text": match.group(0)})
+            content_blocks.append({"type": "text", "text": raw_text[block_start:block_end]})
         elif tool_block is not None:
             tool_calls.append(tool_block)
             content_blocks.append(tool_block)
 
-        cursor = match.end()
+        cursor = block_end
+
+    for _ in range(unclosed_count):
+        validation_errors.append(f"Unclosed {_TOOL_START} marker missing {_TOOL_END}.")
 
     trailing = raw_text[cursor:]
-    # Check for unclosed @@TOOL_CALL@@ markers outside fences in unmatched segments.
-    unmatched_pos = 0
-    for m in matches:
-        segment = raw_text[unmatched_pos : m.start()]
-        for marker_match in re.finditer(re.escape(_TOOL_START), segment):
-            abs_pos = unmatched_pos + marker_match.start()
-            if not _is_inside_spans(abs_pos, fenced_spans):
-                validation_errors.append(
-                    f"Unclosed {_TOOL_START} marker missing {_TOOL_END}."
-                )
-        unmatched_pos = m.end()
-
-    for marker_match in re.finditer(re.escape(_TOOL_START), trailing):
-        abs_pos = cursor + marker_match.start()
-        if not _is_inside_spans(abs_pos, fenced_spans):
-            validation_errors.append(
-                f"Unclosed {_TOOL_START} marker missing {_TOOL_END}."
-            )
-
     if trailing.strip():
         content_blocks.append({"type": "text", "text": trailing.strip()})
 
@@ -234,9 +321,17 @@ def build_correction_prompt(errors: list[str], tools: list[ToolDef] | None = Non
         f"{error_lines}\n"
         f"{tool_hint}"
         "Please re-output your response correctly.\n"
-        f"Every tool call MUST be at top level (not inside markdown code fences) in this exact "
-        f"format:\n"
+        f"Every tool call MUST start with {_TOOL_START} and end with {_TOOL_END} at top level:\n"
         f'{_TOOL_START}{{"name":"<tool_name>","input":{{...}}}}{_TOOL_END}\n'
-        "Ensure valid JSON matching the tool's input_schema, or answer in plain text without "
-        "tool markers."
+        "IMPORTANT for multi-line or code parameters (Write content, Edit strings, "
+        "Bash command): pass them using @@FIELD <param_name>@@ followed by a fenced "
+        "code block inside "
+        f"{_TOOL_START}...{_TOOL_END} so quotes/backslashes/HTML stay intact, e.g.:\n"
+        f'{_TOOL_START}{{"name":"Write","input":{{"file_path":"app.py"}}}}\n'
+        "@@FIELD content@@\n"
+        "```python\n"
+        "print('hello')\n"
+        "```\n"
+        f"{_TOOL_END}\n"
+        "Or answer in plain text without tool markers."
     )

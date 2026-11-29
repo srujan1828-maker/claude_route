@@ -86,13 +86,32 @@ def _flatten_tool_result_content(content: Any, max_tool_result_chars: int) -> st
     return _truncate_text(raw, max_tool_result_chars)
 
 
+def _compact_tool_use_input(
+    tool_input: Any,
+    max_field_chars: int,
+) -> dict[str, Any]:
+    """Summarize bulky tool_use inputs (e.g. old Write file bodies) while keeping metadata."""
+    if not isinstance(tool_input, dict):
+        return {}
+    compacted: dict[str, Any] = {}
+    for key, val in tool_input.items():
+        if isinstance(val, str) and len(val) > max_field_chars:
+            compacted[key] = f"<omitted {len(val)} chars>"
+        else:
+            compacted[key] = val
+    return compacted
+
+
 def _flatten_message_content(
     content: str | list[dict[str, Any]],
     max_tool_result_chars: int,
+    *,
+    compact_tool_use_chars: int | None = None,
+    max_text_chars: int = 0,
 ) -> str:
     """Flatten a message's content (string or Anthropic content blocks)."""
     if isinstance(content, str):
-        return content
+        return _truncate_text(content, max_text_chars) if max_text_chars > 0 else content
 
     parts: list[str] = []
     for block in content:
@@ -101,13 +120,19 @@ def _flatten_message_content(
             continue
         btype = block.get("type")
         if btype == "text":
-            parts.append(str(block.get("text", "")))
+            txt = str(block.get("text", ""))
+            if max_text_chars > 0:
+                txt = _truncate_text(txt, max_text_chars)
+            parts.append(txt)
         elif btype == "image":
             parts.append("[image omitted]")
         elif btype == "tool_use":
             tool_id = block.get("id", "")
             name = block.get("name", "")
-            tool_input = json.dumps(block.get("input", {}), ensure_ascii=False)
+            raw_input = block.get("input", {})
+            if compact_tool_use_chars is not None:
+                raw_input = _compact_tool_use_input(raw_input, compact_tool_use_chars)
+            tool_input = json.dumps(raw_input, ensure_ascii=False)
             parts.append(f"[Tool Use id={tool_id} name={name}]\n{tool_input}")
         elif btype == "tool_result":
             tool_use_id = block.get("tool_use_id", "")
@@ -116,7 +141,10 @@ def _flatten_message_content(
             err_tag = " error=true" if is_error else ""
             parts.append(f"[Tool Result tool_use_id={tool_use_id}{err_tag}]\n{body}")
         elif "text" in block:
-            parts.append(str(block["text"]))
+            txt = str(block["text"])
+            if max_text_chars > 0:
+                txt = _truncate_text(txt, max_text_chars)
+            parts.append(txt)
         else:
             parts.append(json.dumps(block, ensure_ascii=False))
     return "\n".join(p for p in parts if p != "")
@@ -198,60 +226,163 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
         "You have access to the following tools (JSON Schemas):\n"
         f"{tools_json}\n\n"
         "STRICT TOOL CALL FORMAT:\n"
-        "When you want to invoke a tool, output one or more blocks using this exact syntax "
-        "at the top level (do NOT wrap tool call markers inside markdown triple-backtick "
-        "code fences):\n"
+        "When invoking tools, output one or more blocks at the top level using:\n"
         '@@TOOL_CALL@@{"name":"<tool_name>","input":{...}}@@END@@\n'
+        "For multi-line, HTML/CSS/JS/Python code, or complex strings (e.g. Write content, "
+        "Edit old_string/new_string, Bash command), pass metadata fields in JSON and put "
+        "the multi-line value inside a markdown code fence after @@FIELD <param_name>@@ "
+        "before @@END@@ (use 4+ backticks if the content itself contains triple backticks):\n"
+        '@@TOOL_CALL@@{"name":"Write","input":{"file_path":"app.py"}}\n'
+        "@@FIELD content@@\n"
+        "```python\n"
+        'print("hello")\n'
+        "```\n"
+        "@@END@@\n"
         "Rules:\n"
-        "- Multiple tool calls in a single response are allowed; emit one "
-        "@@TOOL_CALL@@...@@END@@ block per call.\n"
+        "- Multiple tool calls in a single response are allowed; batch independent "
+        "Read/Write/Edit calls together in a single response whenever possible.\n"
+        "- Do NOT wrap @@TOOL_CALL@@ or @@END@@ markers inside markdown code fences.\n"
         "- Each payload must be valid single-object JSON with \"name\" (one of the declared "
         "tools above) and \"input\" matching that tool's input_schema.\n"
+        "- Execute needed tools directly with minimal filler text.\n"
         "- Do not fabricate tool results; wait for the user's tool_result message.\n"
         "- If no tool is needed, reply normally without @@TOOL_CALL@@ markers."
         f"{tool_choice_hint}"
     )
 
 
+_TURN_FOOTER = (
+    "## Your Turn\n"
+    "Respond as ASSISTANT to the latest USER message above. "
+    "Follow all system and tool-call format instructions."
+)
+
+
+def _assemble_prompt(system_text: str, tools_section: str, convo_lines: list[str]) -> str:
+    sections: list[str] = []
+    if system_text:
+        sections.append(f"## Context & Role\n{system_text}")
+    if tools_section:
+        sections.append(tools_section)
+    if convo_lines:
+        sections.append("## Conversation\n" + "\n\n".join(convo_lines))
+    sections.append(_TURN_FOOTER)
+    return "\n\n".join(sections)
+
+
+def _render_convo_lines(
+    messages: list[Any],
+    *,
+    max_tool_result_chars: int,
+    keep_recent_full: int | None = None,
+    old_tool_result_chars: int = 600,
+    old_tool_use_chars: int = 240,
+    old_text_chars: int = 1200,
+    keep_middle_window: int | None = None,
+) -> list[str]:
+    total = len(messages)
+    cutoff = total if keep_recent_full is None else max(0, total - keep_recent_full)
+
+    if keep_middle_window is not None and total > keep_middle_window + 2:
+        tail_start = total - keep_middle_window
+        selected_indices = [0, *range(tail_start, total)]
+        omitted_count = tail_start - 1
+    else:
+        selected_indices = list(range(total))
+        omitted_count = 0
+
+    lines: list[str] = []
+    for pos, idx in enumerate(selected_indices):
+        if omitted_count > 0 and pos == 1:
+            lines.append(
+                f"### SYSTEM\n[... {omitted_count} earlier turns compacted to fit budget ...]"
+            )
+        msg = messages[idx]
+        role_label = (
+            "USER"
+            if msg.role == "user"
+            else ("ASSISTANT" if msg.role == "assistant" else msg.role.upper())
+        )
+        is_old = keep_recent_full is not None and idx < cutoff
+        body = _flatten_message_content(
+            msg.content,
+            old_tool_result_chars if is_old else max_tool_result_chars,
+            compact_tool_use_chars=old_tool_use_chars if is_old else None,
+            max_text_chars=old_text_chars if is_old else 0,
+        )
+        lines.append(f"### {role_label}\n{body}")
+    return lines
+
+
 def build_prompt(
     request: MessagesRequest | CountTokensRequest,
     max_tool_result_chars: int = 12000,
+    max_prompt_chars: int = 48000,
 ) -> BuiltPrompt:
-    """Flatten system, tools, and conversation messages into a single webchat prompt."""
-    sections: list[str] = []
-
-    system_text = _flatten_system(request.system)
-    if system_text:
-        sections.append(f"## Context & Role\n{system_text}")
-
+    """Flatten system, tools, and conversation messages into a bounded webchat prompt."""
+    raw_system_text = _flatten_system(request.system)
+    system_text = raw_system_text
     tools_section = _format_tools_section(request)
-    if tools_section:
-        sections.append(tools_section)
 
-    convo_lines: list[str] = []
-    for msg in request.messages:
-        role_label = "USER" if msg.role == "user" else (
-            "ASSISTANT" if msg.role == "assistant" else msg.role.upper()
-        )
-        body = _flatten_message_content(msg.content, max_tool_result_chars)
-        convo_lines.append(f"### {role_label}\n{body}")
-
-    if convo_lines:
-        sections.append("## Conversation\n" + "\n\n".join(convo_lines))
-
-    sections.append(
-        "## Your Turn\n"
-        "Respond as ASSISTANT to the latest USER message above. "
-        "Follow all system and tool-call format instructions."
+    convo_lines = _render_convo_lines(
+        request.messages,
+        max_tool_result_chars=max_tool_result_chars,
     )
+    prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
 
-    prompt_text = "\n\n".join(sections)
+    if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars:
+        # Pass 1: Compact tool payloads/results/prose older than the last 4 turns.
+        convo_lines = _render_convo_lines(
+            request.messages,
+            max_tool_result_chars=max_tool_result_chars,
+            keep_recent_full=4,
+            old_tool_result_chars=min(max_tool_result_chars, 600),
+            old_tool_use_chars=240,
+            old_text_chars=1200,
+        )
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+
+    if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars:
+        # Pass 2: Collapse middle turns, preserving first user task + last 4 turns.
+        convo_lines = _render_convo_lines(
+            request.messages,
+            max_tool_result_chars=min(max_tool_result_chars, 4000),
+            keep_recent_full=2,
+            old_tool_result_chars=min(max_tool_result_chars, 300),
+            old_tool_use_chars=160,
+            old_text_chars=800,
+            keep_middle_window=4,
+        )
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+
+    if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars and len(request.messages) > 3:
+        # Pass 2b: Keep only first turn + last 2 turns if still over budget.
+        convo_lines = _render_convo_lines(
+            request.messages,
+            max_tool_result_chars=min(max_tool_result_chars, 3000),
+            keep_recent_full=2,
+            old_tool_result_chars=min(max_tool_result_chars, 300),
+            old_tool_use_chars=160,
+            old_text_chars=600,
+            keep_middle_window=2,
+        )
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+
+    if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars and system_text:
+        # Pass 3: Compact oversized system instructions while keeping head & tail rules.
+        convo_section = "## Conversation\n" + "\n\n".join(convo_lines) if convo_lines else ""
+        overhead = len(tools_section) + len(convo_section) + len(_TURN_FOOTER) + 64
+        sys_budget = max(2000, max_prompt_chars - overhead)
+        if len(system_text) > sys_budget:
+            system_text = _truncate_text(system_text, sys_budget)
+            prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+
     last_user_text = _extract_last_user_text(request, max_tool_result_chars)
     n_tools = len(request.tools) if request.tools else 0
 
     return BuiltPrompt(
         prompt_text=prompt_text,
-        system_chars=len(system_text),
+        system_chars=len(raw_system_text),
         n_messages=len(request.messages),
         n_tools=n_tools,
         last_user_text=last_user_text,

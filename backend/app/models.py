@@ -87,6 +87,7 @@ class RuntimeConfig(BaseModel):
     conversation_mode: ConversationMode = "new_chat"
     log_full_prompts: bool = False
     max_tool_result_chars: int = Field(default=12000, ge=500, le=200000)
+    max_prompt_chars: int = Field(default=48000, ge=4000, le=500000)
     target_site: str = "chatgpt"
 
 
@@ -96,6 +97,7 @@ class RuntimeConfigPatch(BaseModel):
     conversation_mode: ConversationMode | None = None
     log_full_prompts: bool | None = None
     max_tool_result_chars: int | None = Field(default=None, ge=500, le=200000)
+    max_prompt_chars: int | None = Field(default=None, ge=4000, le=500000)
     target_site: str | None = None
 
 

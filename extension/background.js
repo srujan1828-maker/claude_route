@@ -18,6 +18,7 @@ let reconnectTimer = null;
 let heartbeatTimer = null;
 let reconnectAttempt = 0;
 let activeSiteConfig = null;
+const activeJobPorts = new Map();
 let runtimeStatus = {
   connected: false,
   bridgeState: "starting",
@@ -207,6 +208,14 @@ async function handleBackendMessage(msg) {
   }
 
   if (msg.type === "cancel_job") {
+    const port = msg.job_id ? activeJobPorts.get(msg.job_id) : null;
+    if (port) {
+      try {
+        port.postMessage({ type: "cancel_job", job_id: msg.job_id });
+      } catch {
+        // ignore if port disconnected
+      }
+    }
     try {
       const cfg = await getConfig();
       const tab = await findOrOpenTargetTab(activeSiteConfig, cfg.targetSite, false);
@@ -225,15 +234,63 @@ async function handleBackendMessage(msg) {
     try {
       // Activate tab inside Chrome window (without focusing OS window) so Chrome doesn't throttle background timers.
       const tab = await findOrOpenTargetTab(activeSiteConfig, msg.target_site, true);
-      const result = await chrome.tabs.sendMessage(tab.id, {
-        type: "run_prompt",
-        job_id: msg.job_id,
-        site_config: activeSiteConfig,
-        prompt: msg.prompt,
-        new_chat: Boolean(msg.new_chat),
-        timeout_s: msg.timeout_s,
-        stable_s: msg.stable_s,
+      const result = await new Promise((resolve, reject) => {
+        let settled = false;
+        const port = chrome.tabs.connect(tab.id, {
+          name: `webchat-prompt:${msg.job_id}`,
+        });
+        activeJobPorts.set(msg.job_id, port);
+
+        const cleanup = () => {
+          activeJobPorts.delete(msg.job_id);
+          try {
+            port.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+
+        port.onMessage.addListener((reply) => {
+          if (!reply || typeof reply !== "object") return;
+          if (reply.type === "progress") {
+            sendWs({
+              type: "prompt_progress",
+              job_id: msg.job_id,
+              elapsed_ms: reply.elapsed_ms,
+              saw_stop: Boolean(reply.saw_stop),
+              stop_visible: Boolean(reply.stop_visible),
+              saw_new_message: Boolean(reply.saw_new_message),
+              text_len: Number(reply.text_len || 0),
+            });
+            return;
+          }
+          if (reply.type === "result" && !settled) {
+            settled = true;
+            cleanup();
+            resolve(reply.result);
+          }
+        });
+
+        port.onDisconnect.addListener(() => {
+          if (!settled) {
+            settled = true;
+            activeJobPorts.delete(msg.job_id);
+            const lastErr = chrome.runtime.lastError?.message;
+            reject(new Error(lastErr || "Target webchat tab disconnected mid-prompt."));
+          }
+        });
+
+        port.postMessage({
+          type: "run_prompt",
+          job_id: msg.job_id,
+          site_config: activeSiteConfig,
+          prompt: msg.prompt,
+          new_chat: Boolean(msg.new_chat),
+          timeout_s: msg.timeout_s,
+          stable_s: msg.stable_s,
+        });
       });
+
       if (result && result.ok) {
         runtimeStatus.bridgeState = "ready";
         runtimeStatus.lastError = null;

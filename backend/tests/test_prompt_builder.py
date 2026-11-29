@@ -164,3 +164,57 @@ def test_empty_messages_rejected_by_request_models() -> None:
         MessagesRequest(messages=[])
     with pytest.raises(ValidationError):
         CountTokensRequest(messages=[])
+
+
+def test_build_prompt_compacts_history_and_huge_system_to_fit_budget() -> None:
+    huge_file = "x = 1\n" * 4000  # ~24KB
+    huge_result = "LINE\n" * 3000  # ~15KB
+    messages: list[MessageInput] = [
+        MessageInput(role="user", content="Build a complete web app in D:/webapp"),
+        MessageInput(
+            role="assistant",
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Write",
+                    "input": {"file_path": "D:/webapp/app.py", "content": huge_file},
+                }
+            ],
+        ),
+        MessageInput(
+            role="user",
+            content=[
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": huge_result,
+                }
+            ],
+        ),
+        MessageInput(role="assistant", content="Wrote app.py cleanly."),
+        MessageInput(role="user", content="Now add styles.css"),
+        MessageInput(role="assistant", content="Adding styles.css next."),
+        MessageInput(role="user", content="Make sure responsive grid works"),
+    ]
+    huge_system = ("SYSTEM_HEAD_RULE\n" * 2000) + ("SYSTEM_TAIL_RULE\n" * 2000)
+    req = MessagesRequest(
+        system=huge_system,
+        messages=messages,
+        tools=[
+            ToolDef(
+                name="Write",
+                description="Write file",
+                input_schema={"type": "object", "properties": {"file_path": {"type": "string"}}},
+            )
+        ],
+    )
+    built = build_prompt(req, max_tool_result_chars=12000, max_prompt_chars=18000)
+    assert built.system_chars == len(huge_system.strip())
+    assert len(built.prompt_text) <= 20000
+    assert "Build a complete web app in D:/webapp" in built.prompt_text
+    assert "Make sure responsive grid works" in built.prompt_text
+    assert "SYSTEM_HEAD_RULE" in built.prompt_text
+    assert "SYSTEM_TAIL_RULE" in built.prompt_text
+    assert "@@FIELD <param_name>@@" in built.prompt_text
+    assert "batch independent Read/Write/Edit" in built.prompt_text

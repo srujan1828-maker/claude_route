@@ -173,3 +173,81 @@ def test_build_correction_prompt_with_and_without_tools() -> None:
     assert "Unknown tool" in p_with_tools
     assert "read_file" in p_with_tools
     assert "add_numbers" in p_with_tools
+
+
+def test_parse_fenced_field_blocks_preserve_raw_code_and_nested_end_markers() -> None:
+    tools = [
+        ToolDef(
+            name="Write",
+            description="Write a file",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["file_path", "content"],
+            },
+        ),
+        ToolDef(
+            name="Edit",
+            description="Edit a file",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["file_path", "old_string", "new_string"],
+            },
+        ),
+    ]
+    raw = (
+        '@@TOOL_CALL@@{"name":"Write","input":{"file_path":"D:/app/main.py"}}\n'
+        "@@FIELD content@@\n"
+        "```python\n"
+        'if __name__ == "__main__":\n'
+        '    print("Hello \\"world\\" @@END@@")\n'
+        "```\n"
+        "@@END@@\n"
+        '@@TOOL_CALL@@{"name":"Write","input":{"file_path":"D:/app/README.md"}}\n'
+        "@@FIELD content@@\n"
+        "````markdown\n"
+        "# Demo\n\n"
+        "```bash\n"
+        "npm run dev\n"
+        "```\n"
+        "````\n"
+        "@@END@@\n"
+        '@@TOOL_CALL@@{"name":"Edit","input":{"file_path":"D:/app/index.html"}}\n'
+        "@@FIELD old_string@@\n"
+        "```html\n"
+        '<div class="old">Hi</div>\n'
+        "```\n"
+        "@@FIELD new_string@@\n"
+        "```html\n"
+        '<div class="new">Hello</div>\n'
+        "```\n"
+        "@@END@@"
+    )
+    parsed = parse_reply(raw, tools)
+    assert parsed.validation_errors == []
+    assert parsed.stop_reason == "tool_use"
+    assert len(parsed.tool_calls) == 3
+
+    assert parsed.tool_calls[0]["name"] == "Write"
+    assert parsed.tool_calls[0]["input"]["file_path"] == "D:/app/main.py"
+    assert parsed.tool_calls[0]["input"]["content"] == (
+        'if __name__ == "__main__":\n    print("Hello \\"world\\" @@END@@")'
+    )
+
+    assert parsed.tool_calls[1]["name"] == "Write"
+    assert parsed.tool_calls[1]["input"]["content"] == "# Demo\n\n```bash\nnpm run dev\n```"
+
+    assert parsed.tool_calls[2]["name"] == "Edit"
+    assert parsed.tool_calls[2]["input"] == {
+        "file_path": "D:/app/index.html",
+        "old_string": '<div class="old">Hi</div>',
+        "new_string": '<div class="new">Hello</div>',
+    }

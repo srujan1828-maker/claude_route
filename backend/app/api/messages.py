@@ -54,13 +54,16 @@ def _client_ip_hash(request: Request) -> str:
     return hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
 
 
-def _get_max_tool_result_chars(request: Request) -> int:
-    """Read max_tool_result_chars from runtime_config if available."""
+def _get_prompt_limits(request: Request) -> tuple[int, int]:
+    """Read (max_tool_result_chars, max_prompt_chars) from runtime_config if available."""
     runtime_cfg_mgr = getattr(request.app.state, "runtime_config", None)
     if runtime_cfg_mgr is not None:
         cfg = runtime_cfg_mgr.get()
-        return int(getattr(cfg, "max_tool_result_chars", 12000))
-    return 12000
+        return (
+            int(getattr(cfg, "max_tool_result_chars", 12000)),
+            int(getattr(cfg, "max_prompt_chars", 48000)),
+        )
+    return 12000, 48000
 
 
 def _map_execution_error(exc: Exception) -> JSONResponse:
@@ -215,8 +218,12 @@ async def retrieve_model(model_id: str) -> Any:
 @router.post("/messages/count_tokens", dependencies=[Depends(require_agent_key)])
 async def count_tokens(request: Request, body: CountTokensRequest) -> dict[str, int]:
     """Estimate input token count from the flattened prompt length."""
-    max_chars = _get_max_tool_result_chars(request)
-    built = build_prompt(body, max_tool_result_chars=max_chars)
+    max_tool_chars, max_prompt_chars = _get_prompt_limits(request)
+    built = build_prompt(
+        body,
+        max_tool_result_chars=max_tool_chars,
+        max_prompt_chars=max_prompt_chars,
+    )
     est = max(1, len(built.prompt_text) // 4)
     return {"input_tokens": est}
 

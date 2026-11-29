@@ -465,3 +465,33 @@ async def test_event_redacts_secrets_and_correction_tokens_counted() -> None:
         assert "[REDACTED]" in failed_events[-1]["error"]
     finally:
         await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_retries_once_and_fails_without_pausing_if_still_empty() -> None:
+    calls_mode = "recover"
+
+    async def handler(idx: int, prompt: str, new_chat: bool, cancel_check: Any) -> str:
+        if calls_mode == "recover" and idx == 1:
+            return ""
+        if calls_mode == "recover" and idx == 2:
+            return "recovered reply"
+        return ""
+
+    driver = FakeDriver(handler)
+    mgr = JobManager(driver, FakeLogStore(), FakeRuntimeConfigManager())
+    await mgr.start()
+    try:
+        res = await mgr.submit_and_wait(_make_request("hello"), "ip")
+        assert res.reply_text == "recovered reply"
+        assert len(driver.calls) == 2
+
+        calls_mode = "always_empty"
+        driver.calls.clear()
+        with pytest.raises(BrowserUnavailableError) as exc_info:
+            await mgr.submit_and_wait(_make_request("hello again"), "ip")
+        assert len(driver.calls) == 2
+        assert exc_info.value.bridge_state == "ready"
+        assert mgr.status()["paused"] is False
+    finally:
+        await mgr.stop()

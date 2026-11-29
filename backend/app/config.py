@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     REPLY_TIMEOUT_SECONDS: int = 180
     REPLY_STABLE_SECONDS: float = 1.5
     MAX_TOOL_RESULT_CHARS: int = 12000
+    MAX_PROMPT_CHARS: int = 48000
     QUEUE_MAX_SIZE: int = 20
     LOG_FULL_PROMPTS: bool = False
 
@@ -110,6 +111,7 @@ class RuntimeConfigManager:
                 conversation_mode=settings.CONVERSATION_MODE,
                 log_full_prompts=settings.LOG_FULL_PROMPTS,
                 max_tool_result_chars=settings.MAX_TOOL_RESULT_CHARS,
+                max_prompt_chars=settings.MAX_PROMPT_CHARS,
                 target_site=settings.TARGET_SITE,
             )
         else:

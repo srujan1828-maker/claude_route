@@ -1,6 +1,6 @@
 /* Content script injected into gemini.google.com and chatgpt.com tabs. */
 (() => {
-  const SCRIPT_VERSION = "0.2.0";
+  const SCRIPT_VERSION = "0.3.0";
   if (window.__webchatBridgeContentVersion === SCRIPT_VERSION) {
     return;
   }
@@ -177,6 +177,86 @@
     return { count: 0, selector: null };
   }
 
+  function extractCodeBlockFence(blockEl) {
+    const codeEl =
+      blockEl.querySelector("pre code") ||
+      blockEl.querySelector("pre") ||
+      blockEl.querySelector("code") ||
+      blockEl;
+    const rawCode = String(codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+    let lang = "";
+    const cls = (codeEl.getAttribute && codeEl.getAttribute("class")) || "";
+    const langMatch = cls.match(/\blanguage-([a-z0-9_+-]+)/i);
+    if (langMatch) {
+      lang = langMatch[1].toLowerCase();
+    }
+    // Use a fence longer than any consecutive backtick run inside rawCode.
+    const runs = rawCode.match(/`+/g) || [];
+    const maxRun = runs.reduce((m, s) => Math.max(m, s.length), 0);
+    const fence = "`".repeat(Math.max(3, maxRun + 1));
+    return `${fence}${lang}\n${rawCode}\n${fence}`;
+  }
+
+  function collectFormattedParts(node, out) {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const val = node.nodeValue || "";
+      if (val) out.push(val);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+    const tag = node.tagName.toLowerCase();
+    if (
+      tag === "button" ||
+      tag === "mat-icon" ||
+      tag === "svg" ||
+      (node.classList &&
+        (node.classList.contains("code-block-decoration") ||
+          node.classList.contains("buttons"))) ||
+      node.getAttribute("aria-hidden") === "true" ||
+      node.hasAttribute("hidden")
+    ) {
+      return;
+    }
+
+    if (tag === "code-block" || tag === "pre") {
+      out.push(`\n${extractCodeBlockFence(node)}\n`);
+      return;
+    }
+
+    if (tag === "br") {
+      out.push("\n");
+      return;
+    }
+
+    if (!node.querySelector || !node.querySelector("code-block, pre")) {
+      const txt = node.innerText ?? node.textContent ?? "";
+      if (txt) {
+        const isBlock = /^(p|div|section|article|blockquote|li|h[1-6]|tr)$/.test(tag);
+        out.push(isBlock ? `\n${txt}\n` : txt);
+      }
+      return;
+    }
+
+    for (const child of node.childNodes) {
+      collectFormattedParts(child, out);
+    }
+  }
+
+  function extractFormattedMessageText(el) {
+    if (!el) return "";
+    if (!el.querySelector || !el.querySelector("code-block, pre")) {
+      return String(el.innerText ?? el.textContent ?? "").trim();
+    }
+    const parts = [];
+    collectFormattedParts(el, parts);
+    return parts
+      .join("")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
   function latestAssistantText(selectors, preferredSelector) {
     const ordered = Array.isArray(selectors) ? [...selectors] : [];
     if (preferredSelector && ordered.includes(preferredSelector)) {
@@ -187,8 +267,7 @@
       const matches = querySelectorAllCompat(sel);
       if (matches.length > 0) {
         const last = matches[matches.length - 1];
-        const raw = last.innerText ?? last.textContent ?? "";
-        return { count: matches.length, text: raw.trim() };
+        return { count: matches.length, text: extractFormattedMessageText(last) };
       }
     }
     return { count: 0, text: "" };
@@ -424,7 +503,7 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  async function runPrompt(msg) {
+  async function runPrompt(msg, onProgress = null) {
     const { job_id: jobId, site_config: siteConfig, prompt, new_chat: newChat, timeout_s: timeoutS, stable_s: stableS } = msg;
 
     const initialBlock = detectBlockingState(siteConfig);
@@ -491,12 +570,17 @@
     }
     sendHit.el.click();
 
-    const deadline = Date.now() + Number(timeoutS || 180) * 1000;
+    const pollStartedAt = Date.now();
+    const deadline = pollStartedAt + Number(timeoutS || 180) * 1000;
     const stableMs = Math.max(200, Number(stableS || 1.5) * 1000);
+    const emptyGraceMs = 15000;
     let sawStop = false;
+    let sawStopGoneSince = null;
     let sawNewMessage = false;
+    let retriedSendClick = false;
     let lastText = "";
-    let lastChangeAt = Date.now();
+    let lastChangeAt = pollStartedAt;
+    let lastProgressAt = pollStartedAt;
 
     while (true) {
       if (activeCancelledJobs.has(jobId)) {
@@ -515,7 +599,8 @@
         return { ok: false, ...blocked };
       }
 
-      if (Date.now() >= deadline) {
+      const now = Date.now();
+      if (now >= deadline) {
         const stopHit = findVisible(siteConfig.stop_button);
         if (stopHit) stopHit.el.click();
         return {
@@ -534,7 +619,12 @@
             "button.send-button.stop",
           ])
       );
-      if (stopVisible) sawStop = true;
+      if (stopVisible) {
+        sawStop = true;
+        sawStopGoneSince = null;
+      } else if (sawStop) {
+        if (sawStopGoneSince === null) sawStopGoneSince = now;
+      }
 
       const { count, text } = latestAssistantText(
         siteConfig.assistant_message,
@@ -542,18 +632,46 @@
       );
       if (count > prevCount) sawNewMessage = true;
 
-      const now = Date.now();
+      // Safety retry if send click was dropped while prompt stayed in the editor
+      if (
+        !retriedSendClick &&
+        !sawStop &&
+        !sawNewMessage &&
+        now - pollStartedAt >= 2000 &&
+        readEditorText(promptHit.el).trim().length >= Math.min(20, insertedLen)
+      ) {
+        retriedSendClick = true;
+        const retrySend = findVisible(siteConfig.send_button, { requireEnabled: true });
+        if (retrySend) {
+          retrySend.el.click();
+        }
+      }
+
       if (text !== lastText) {
         lastText = text;
         lastChangeAt = now;
       }
 
+      if (onProgress && now - lastProgressAt >= 4000) {
+        lastProgressAt = now;
+        try {
+          onProgress({
+            elapsed_ms: now - pollStartedAt,
+            saw_stop: sawStop,
+            stop_visible: stopVisible,
+            saw_new_message: sawNewMessage,
+            text_len: text.length,
+          });
+        } catch {
+          // ignore progress errors
+        }
+      }
+
       const hasNonemptyReply = sawNewMessage && text.length > 0;
-      const finishedEmpty = sawStop && !stopVisible;
       const requiredQuietMs = sawStop ? stableMs : Math.max(stableMs, 3500);
       if (
         !stopVisible &&
-        (hasNonemptyReply || finishedEmpty) &&
+        hasNonemptyReply &&
         now - lastChangeAt >= requiredQuietMs
       ) {
         return {
@@ -563,8 +681,65 @@
         };
       }
 
+      if (
+        !stopVisible &&
+        sawStop &&
+        !hasNonemptyReply &&
+        sawStopGoneSince !== null &&
+        now - sawStopGoneSince >= emptyGraceMs
+      ) {
+        return {
+          ok: true,
+          text: "",
+          current_url: window.location.href,
+        };
+      }
+
       await sleep(100);
     }
+  }
+
+  if (chrome?.runtime?.onConnect) {
+    chrome.runtime.onConnect.addListener((port) => {
+      if (window.__webchatBridgeContentVersion !== SCRIPT_VERSION) return;
+      if (!port || !port.name || !port.name.startsWith("webchat-prompt:")) return;
+
+      let portDisconnected = false;
+      port.onDisconnect.addListener(() => {
+        portDisconnected = true;
+      });
+
+      port.onMessage.addListener((msg) => {
+        if (window.__webchatBridgeContentVersion !== SCRIPT_VERSION) return;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "cancel_job") {
+          if (msg.job_id) activeCancelledJobs.add(msg.job_id);
+          return;
+        }
+        if (msg.type === "run_prompt") {
+          const sendSafe = (payload) => {
+            if (portDisconnected) return;
+            try {
+              port.postMessage(payload);
+            } catch {
+              // port closed
+            }
+          };
+          runPrompt(msg, (progress) => sendSafe({ type: "progress", ...progress }))
+            .then((result) => sendSafe({ type: "result", result }))
+            .catch((err) =>
+              sendSafe({
+                type: "result",
+                result: {
+                  ok: false,
+                  bridge_state: "error",
+                  error: err?.message || String(err),
+                },
+              })
+            );
+        }
+      });
+    });
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
