@@ -1,9 +1,10 @@
 /* Content script injected into gemini.google.com and chatgpt.com tabs. */
 (() => {
-  if (window.__webchatBridgeContentLoaded) {
+  const SCRIPT_VERSION = "0.2.0";
+  if (window.__webchatBridgeContentVersion === SCRIPT_VERSION) {
     return;
   }
-  window.__webchatBridgeContentLoaded = true;
+  window.__webchatBridgeContentVersion = SCRIPT_VERSION;
 
   const activeCancelledJobs = new Set();
 
@@ -303,19 +304,21 @@
   }
 
   function populateParagraphsFragment(el, text) {
-    const rawLines = String(text || "").split(/\r?\n/);
-    // Keep DOM paragraph count bounded so Quill processes large prompts in <50ms.
-    const lines =
-      rawLines.length > 250
-        ? String(text || "").split(/\r?\n\r?\n/)
-        : rawLines;
+    // Group by blank-line paragraphs and preserve single newlines with <br> so large prompts stay under ~100 <p> nodes.
+    const paragraphs = String(text || "").split(/\r?\n\r?\n/);
     const frag = document.createDocumentFragment();
-    for (const line of lines) {
+    for (const para of paragraphs) {
       const p = document.createElement("p");
-      if (line.length > 0) {
-        p.textContent = line;
-      } else {
+      const subLines = para.split(/\r?\n/);
+      if (subLines.length === 1 && subLines[0].length === 0) {
         p.appendChild(document.createElement("br"));
+      } else {
+        subLines.forEach((line, idx) => {
+          if (idx > 0) p.appendChild(document.createElement("br"));
+          if (line.length > 0) {
+            p.appendChild(document.createTextNode(line));
+          }
+        });
       }
       frag.appendChild(p);
     }
@@ -364,7 +367,19 @@
       return;
     }
 
-    // Strategy 1: Synthetic paste event (native path for Quill / ProseMirror when honored)
+    // Strategy 1: Structured <p>/<br> DocumentFragment + InputEvent (fast O(N) & avoids execCommand freeze/truncation)
+    try {
+      clearContentEditable(el);
+      populateParagraphsFragment(el, text);
+      await sleep(80);
+      if (editorMatchesPrompt(el, text)) {
+        return;
+      }
+    } catch {
+      // Continue to Strategy 2
+    }
+
+    // Strategy 2: Synthetic paste event fallback
     try {
       clearContentEditable(el);
       const dt = new DataTransfer();
@@ -375,22 +390,10 @@
         clipboardData: dt,
       });
       el.dispatchEvent(pasteEvt);
-      await sleep(100);
+      await sleep(80);
       if (editorMatchesPrompt(el, text)) {
         if (el.classList) el.classList.remove("ql-blank");
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return;
-      }
-    } catch {
-      // Continue to Strategy 2
-    }
-
-    // Strategy 2: Structured <p> DocumentFragment + InputEvent (fast & avoids execCommand newline truncation)
-    try {
-      clearContentEditable(el);
-      populateParagraphsFragment(el, text);
-      await sleep(100);
-      if (editorMatchesPrompt(el, text)) {
         return;
       }
     } catch {
@@ -402,7 +405,7 @@
       try {
         clearContentEditable(el);
         const inserted = document.execCommand("insertText", false, text);
-        await sleep(80);
+        await sleep(60);
         if (inserted && editorMatchesPrompt(el, text)) {
           if (el.classList) el.classList.remove("ql-blank");
           el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -523,7 +526,14 @@
         };
       }
 
-      const stopVisible = Boolean(findVisible(siteConfig.stop_button));
+      const stopVisible = Boolean(
+        findVisible(siteConfig.stop_button) ||
+          findVisible([
+            "model-response [aria-busy='true']",
+            "model-response mat-progress-spinner",
+            "button.send-button.stop",
+          ])
+      );
       if (stopVisible) sawStop = true;
 
       const { count, text } = latestAssistantText(
@@ -540,10 +550,11 @@
 
       const hasNonemptyReply = sawNewMessage && text.length > 0;
       const finishedEmpty = sawStop && !stopVisible;
+      const requiredQuietMs = sawStop ? stableMs : Math.max(stableMs, 3500);
       if (
         !stopVisible &&
         (hasNonemptyReply || finishedEmpty) &&
-        now - lastChangeAt >= stableMs
+        now - lastChangeAt >= requiredQuietMs
       ) {
         return {
           ok: true,
@@ -557,9 +568,10 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (window.__webchatBridgeContentVersion !== SCRIPT_VERSION) return false;
     if (!msg || typeof msg !== "object") return false;
     if (msg.type === "ping") {
-      sendResponse({ ok: true, url: window.location.href });
+      sendResponse({ ok: true, version: SCRIPT_VERSION, url: window.location.href });
       return false;
     }
     if (msg.type === "check_health") {

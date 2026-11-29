@@ -161,6 +161,14 @@ def _extract_last_user_text(
     return ""
 
 
+def _compact_tool_description(desc: str, max_len: int = 280) -> str:
+    clean = " ".join(desc.split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len].rsplit(" ", 1)[0]
+    return f"{cut}..."
+
+
 def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
     """Render tool definitions and strict @@TOOL_CALL@@ protocol instructions."""
     tools = request.tools or []
@@ -170,7 +178,7 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
     tool_specs = [
         {
             "name": t.name,
-            "description": t.description or "",
+            "description": _compact_tool_description(t.description or ""),
             "input_schema": t.input_schema or {"type": "object", "properties": {}},
         }
         for t in tools
@@ -214,7 +222,7 @@ def build_prompt(
 
     system_text = _flatten_system(request.system)
     if system_text:
-        sections.append(f"## System Instructions\n{system_text}")
+        sections.append(f"## Context & Role\n{system_text}")
 
     tools_section = _format_tools_section(request)
     if tools_section:

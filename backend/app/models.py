@@ -130,6 +130,7 @@ class AdminStatusResponse(BaseModel):
     version: str
     mock_mode: bool = False
     target_site: str | None = None
+    ext_version: str | None = None
 
 
 class BridgeEvent(BaseModel):

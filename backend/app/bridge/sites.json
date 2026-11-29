@@ -84,9 +84,12 @@
     ],
     "stop_button": [
       "button[aria-label*='Stop' i]",
+      "button[mattooltip*='Stop' i]",
       "button[aria-label='Stop response']",
       "button[aria-label='Stop generating']",
       "button.send-button.stop",
+      "button.stop",
+      "button:has(.stop-icon)",
       "button:has(mat-icon[data-mat-icon-name='stop'])",
       "button:has(mat-icon[fonticon='stop'])",
       "button:has(mat-icon[fonticon='stop_circle'])",

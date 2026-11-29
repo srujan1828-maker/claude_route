@@ -65,6 +65,7 @@ async def get_status(request: Request) -> AdminStatusResponse:
         version=settings.VERSION,
         mock_mode=settings.MOCK_MODE,
         target_site=driver_state.get("target_site"),
+        ext_version=driver_state.get("ext_version"),
     )
 
 

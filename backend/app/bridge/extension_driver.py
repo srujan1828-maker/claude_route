@@ -66,6 +66,7 @@ class ExtensionBridgeDriver:
             "Chrome extension is not connected. Load extension/ in Chrome and connect."
         )
         self._current_url: str = ""
+        self._ext_version: str | None = None
         self._op_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
 
@@ -118,6 +119,7 @@ class ExtensionBridgeDriver:
                 or "Chrome extension is not connected. Load extension/ in Chrome and connect.",
                 "target_site": self.target_site,
                 "current_url": self._current_url,
+                "ext_version": self._ext_version,
             }
         return {
             "bridge_state": self._bridge_state,
@@ -125,6 +127,7 @@ class ExtensionBridgeDriver:
             "last_error": self._last_error,
             "target_site": self.target_site,
             "current_url": self._current_url,
+            "ext_version": self._ext_version,
         }
 
     async def start(self) -> None:
@@ -210,10 +213,20 @@ class ExtensionBridgeDriver:
             raw_state = str(payload.get("bridge_state", "ready"))
             state: BridgeState = raw_state if raw_state in _VALID_STATES else "error"  # type: ignore[assignment]
             url = str(payload.get("current_url", "") or "")
+            ext_ver = payload.get("ext_version")
+            if ext_ver:
+                self._ext_version = str(ext_ver)
             error = payload.get("error")
             err_str = str(error) if error else None
             if url:
                 self._current_url = url
+            if msg_type == "hello":
+                logger.info(
+                    "Chrome extension hello ext_version=%s state=%s url=%s",
+                    self._ext_version or "unknown",
+                    state,
+                    self._current_url,
+                )
             changed = self._set_state(state, err_str)
             if changed:
                 await self._emit_state_changed(state, err_str)
@@ -225,6 +238,9 @@ class ExtensionBridgeDriver:
             raw_state = str(payload.get("bridge_state", "error"))
             state = raw_state if raw_state in _VALID_STATES else "error"  # type: ignore[assignment]
             url = str(payload.get("current_url", "") or "")
+            ext_ver = payload.get("ext_version")
+            if ext_ver:
+                self._ext_version = str(ext_ver)
             err = payload.get("error")
             err_str = str(err) if err else None
             if url:

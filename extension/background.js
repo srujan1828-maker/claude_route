@@ -6,6 +6,8 @@ const DEFAULTS = {
   targetSite: "gemini",
 };
 
+const EXT_VERSION = chrome.runtime.getManifest().version || "0.2.0";
+
 const SITE_URLS = {
   gemini: "https://gemini.google.com/app",
   chatgpt: "https://chatgpt.com/",
@@ -67,15 +69,18 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
 
 async function ensureContentScript(tabId) {
   try {
-    await chrome.tabs.sendMessage(tabId, { type: "ping" });
-    return;
+    const res = await chrome.tabs.sendMessage(tabId, { type: "ping" });
+    if (res && res.version === EXT_VERSION) {
+      return;
+    }
   } catch {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["content.js"],
-    });
-    await sleep(100);
+    // Inject below when not loaded yet
   }
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ["content.js"],
+  });
+  await sleep(100);
 }
 
 async function findOrOpenTargetTab(siteConfig, targetSite, activate = false) {
@@ -131,7 +136,7 @@ async function handleBackendMessage(msg) {
     runtimeStatus.targetSite = targetSite;
     await chrome.storage.local.set({ targetSite });
     const health = await reportTabHealth(activeSiteConfig, targetSite);
-    sendWs({ type: "hello", ...health });
+    sendWs({ type: "hello", ext_version: EXT_VERSION, ...health });
     return;
   }
 
@@ -152,6 +157,7 @@ async function handleBackendMessage(msg) {
     sendWs({
       type: "health_result",
       request_id: msg.request_id,
+      ext_version: EXT_VERSION,
       ...health,
     });
     return;
@@ -217,7 +223,8 @@ async function handleBackendMessage(msg) {
   if (msg.type === "run_prompt") {
     activeSiteConfig = msg.site_config || activeSiteConfig;
     try {
-      const tab = await findOrOpenTargetTab(activeSiteConfig, msg.target_site, false);
+      // Activate tab inside Chrome window (without focusing OS window) so Chrome doesn't throttle background timers.
+      const tab = await findOrOpenTargetTab(activeSiteConfig, msg.target_site, true);
       const result = await chrome.tabs.sendMessage(tab.id, {
         type: "run_prompt",
         job_id: msg.job_id,
@@ -315,6 +322,7 @@ async function connectWebSocket(forceReconnect = false) {
         if (ws && ws.readyState === WebSocket.OPEN) {
           sendWs({
             type: "heartbeat",
+            ext_version: EXT_VERSION,
             bridge_state: runtimeStatus.bridgeState,
             current_url: runtimeStatus.currentUrl,
             error: runtimeStatus.lastError,
