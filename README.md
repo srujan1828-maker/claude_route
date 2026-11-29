@@ -104,12 +104,17 @@ Run the complete stack locally with the built-in deterministic mock chat server 
      cd backend
      python scripts/run_local.py --site mock --with-frontend
      ```
-   - **Local Gemini (`gemini.google.com`) or ChatGPT (`chatgpt.com`) + Dashboard:**
-     Opens a visible Chromium window on your machine so you can sign in directly (saved in `backend/data/profile`) without Docker or noVNC:
+   - **Local Gemini (`gemini.google.com`) or ChatGPT (`chatgpt.com`) via Chrome Extension (Recommended for Google Sign-In):**
+     Uses your own signed-in Chrome browser via the `extension/` Manifest V3 connector (avoids Google's automated-browser sign-in block — see [Extension Setup](docs/EXTENSION_SETUP.md)):
      ```bash
      cd backend
-     python scripts/run_local.py --site gemini --with-frontend
-     # or: python scripts/run_local.py --site chatgpt --with-frontend
+     python scripts/run_local.py --driver extension --site gemini --with-frontend
+     ```
+   - **Local Gemini or ChatGPT via Playwright Chromium:**
+     Opens a visible Playwright Chromium window on your machine (`backend/data/profile`):
+     ```bash
+     cd backend
+     python scripts/run_local.py --site chatgpt --with-frontend
      ```
    You can also switch between `chatgpt`, `gemini`, and `mock` anytime from the **Controls → Runtime Configuration → Target Site** dropdown in the dashboard.
 
@@ -140,6 +145,7 @@ Run the complete stack locally with the built-in deterministic mock chat server 
 
 ## Documentation
 
+- [Chrome Extension Setup](docs/EXTENSION_SETUP.md) — Load the Manifest V3 connector in Chrome to use your signed-in Gemini or ChatGPT session.
 - [Deployment Guide](docs/DEPLOY.md) — Google Drive OAuth, Docker Compose + Caddy/nginx SSE config, Fly.io, SSH-tunneled noVNC login, and Vercel setup.
 - [Claude Code Setup](docs/CLAUDE_CODE_SETUP.md) — `ANTHROPIC_*` environment variables, streaming/non-streaming `curl` checks, and limitations.
 - [Architecture & Decisions](docs/DECISIONS.md) — Wire protocol mapping, tool-call security rules, secret redaction, and auth design.

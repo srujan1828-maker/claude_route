@@ -48,6 +48,12 @@ def main() -> int:
         help="Target webchat profile (default: mock).",
     )
     parser.add_argument(
+        "--driver",
+        choices=["playwright", "extension"],
+        default="playwright",
+        help="Browser driver mode: playwright (bundled Chromium) or extension (Chrome extension).",
+    )
+    parser.add_argument(
         "--port",
         type=int,
         default=8000,
@@ -95,6 +101,7 @@ def main() -> int:
     env["PORT"] = str(args.port)
     env["PUBLIC_BASE_URL"] = f"http://localhost:{args.port}"
     env["HEADLESS"] = "true" if headless else "false"
+    env["DRIVER_MODE"] = args.driver
     env["TARGET_SITE"] = args.site
     env["MOCK_MODE"] = "true" if args.site == "mock" else "false"
     env["MOCK_SITE_URL"] = f"http://127.0.0.1:{args.mock_port}"
@@ -141,7 +148,15 @@ def main() -> int:
                 )
             )
 
-        print(f"WebChat Bridge running locally on http://127.0.0.1:{args.port} (site={args.site})")
+        print(
+            f"WebChat Bridge running locally on http://127.0.0.1:{args.port} "
+            f"(site={args.site}, driver={args.driver})"
+        )
+        if args.driver == "extension":
+            print(
+                "Load the Chrome extension from extension/ in chrome://extensions "
+                "and click Connect in the extension popup."
+            )
         if args.with_frontend:
             print("Frontend dashboard starting on http://localhost:3000")
         print("Press Ctrl+C to stop.")

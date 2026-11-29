@@ -23,7 +23,7 @@ from slowapi.util import get_remote_address
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.api import admin, events, messages
+from app.api import admin, events, extension, messages
 from app.auth import AnthropicHTTPException, KeyManager, anthropic_error, extract_api_key
 from app.config import RuntimeConfigManager, Settings, validate_production_secrets
 
@@ -308,14 +308,24 @@ def _build_lifespan(settings: Settings):
 
         owns_driver = False
         if getattr(app.state, "driver", None) is None:
-            from app.bridge.webchat import WebChatDriver
+            if settings.DRIVER_MODE == "extension" and not settings.MOCK_MODE:
+                from app.bridge.extension_driver import ExtensionBridgeDriver
 
-            app.state.driver = WebChatDriver(
-                settings=settings,
-                data_dir=settings.DATA_DIR,
-                target_site=runtime_config.get().target_site,
-                event_bus=event_bus,
-            )
+                app.state.driver = ExtensionBridgeDriver(
+                    settings=settings,
+                    data_dir=settings.DATA_DIR,
+                    target_site=runtime_config.get().target_site,
+                    event_bus=event_bus,
+                )
+            else:
+                from app.bridge.webchat import WebChatDriver
+
+                app.state.driver = WebChatDriver(
+                    settings=settings,
+                    data_dir=settings.DATA_DIR,
+                    target_site=runtime_config.get().target_site,
+                    event_bus=event_bus,
+                )
             owns_driver = True
 
         owns_job_manager = False
@@ -485,6 +495,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(messages.router, dependencies=[Depends(agent_rate_dep)])
     app.include_router(admin.router, dependencies=[Depends(admin_rate_dep)])
     app.include_router(events.router, dependencies=[Depends(admin_rate_dep)])
+    app.include_router(extension.router)
 
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=cfg.MAX_BODY_BYTES)
     app.add_middleware(ScopedCORSMiddleware, allowed_origin=cfg.FRONTEND_ORIGIN)

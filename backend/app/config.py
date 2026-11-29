@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     MOCK_MODE: bool = False
     MOCK_SITE_URL: str = "http://127.0.0.1:8099"
     TARGET_SITE: str = "chatgpt"
+    DRIVER_MODE: Literal["playwright", "extension"] = "playwright"
+    EXTENSION_KEY: str = ""
 
     CONVERSATION_MODE: Literal["new_chat", "reuse"] = "new_chat"
     REPLY_TIMEOUT_SECONDS: int = 180
