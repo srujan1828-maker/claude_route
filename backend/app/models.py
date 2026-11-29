@@ -84,7 +84,7 @@ class LogRecord(BaseModel):
 class RuntimeConfig(BaseModel):
     reply_timeout_seconds: int = Field(default=180, ge=10, le=900)
     reply_stable_seconds: float = Field(default=1.5, ge=0.2, le=30.0)
-    conversation_mode: ConversationMode = "new_chat"
+    conversation_mode: ConversationMode = "reuse"
     log_full_prompts: bool = False
     max_tool_result_chars: int = Field(default=12000, ge=500, le=200000)
     max_prompt_chars: int = Field(default=48000, ge=4000, le=500000)

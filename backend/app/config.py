@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     DRIVER_MODE: Literal["playwright", "extension"] = "playwright"
     EXTENSION_KEY: str = ""
 
-    CONVERSATION_MODE: Literal["new_chat", "reuse"] = "new_chat"
+    CONVERSATION_MODE: Literal["new_chat", "reuse"] = "reuse"
     REPLY_TIMEOUT_SECONDS: int = 180
     REPLY_STABLE_SECONDS: float = 1.5
     MAX_TOOL_RESULT_CHARS: int = 12000

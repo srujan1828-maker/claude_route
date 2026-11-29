@@ -4,6 +4,7 @@ const DEFAULTS = {
   backendUrl: "http://127.0.0.1:8000",
   apiKey: "dev-admin-key-change-me",
   targetSite: "gemini",
+  singleChat: true,
 };
 
 const EXT_VERSION = chrome.runtime.getManifest().version || "0.2.0";
@@ -33,6 +34,7 @@ async function getConfig() {
     backendUrl: String(stored.backendUrl || DEFAULTS.backendUrl).replace(/\/+$/, ""),
     apiKey: String(stored.apiKey || DEFAULTS.apiKey).trim(),
     targetSite: String(stored.targetSite || DEFAULTS.targetSite),
+    singleChat: stored.singleChat !== undefined ? Boolean(stored.singleChat) : DEFAULTS.singleChat,
   };
 }
 
@@ -232,6 +234,8 @@ async function handleBackendMessage(msg) {
   if (msg.type === "run_prompt") {
     activeSiteConfig = msg.site_config || activeSiteConfig;
     try {
+      const extCfg = await getConfig();
+      const useNewChat = extCfg.singleChat ? false : Boolean(msg.new_chat);
       // Activate tab inside Chrome window (without focusing OS window) so Chrome doesn't throttle background timers.
       const tab = await findOrOpenTargetTab(activeSiteConfig, msg.target_site, true);
       const result = await new Promise((resolve, reject) => {
@@ -285,7 +289,7 @@ async function handleBackendMessage(msg) {
           job_id: msg.job_id,
           site_config: activeSiteConfig,
           prompt: msg.prompt,
-          new_chat: Boolean(msg.new_chat),
+          new_chat: useNewChat,
           timeout_s: msg.timeout_s,
           stable_s: msg.stable_s,
         });
@@ -442,7 +446,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
   if (msg.type === "popup_get_state") {
     getConfig().then((cfg) => {
-      sendResponse({ config: cfg, status: runtimeStatus });
+      sendResponse({ config: cfg, status: { ...runtimeStatus, extVersion: EXT_VERSION } });
     });
     return true;
   }
@@ -452,9 +456,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         backendUrl: msg.backendUrl,
         apiKey: msg.apiKey,
         targetSite: msg.targetSite,
+        singleChat: Boolean(msg.singleChat),
       })
       .then(() => connectWebSocket(true))
-      .then(() => sendResponse({ ok: true, status: runtimeStatus }));
+      .then(() => sendResponse({ ok: true, status: { ...runtimeStatus, extVersion: EXT_VERSION } }));
     return true;
   }
   if (msg.type === "popup_open_tab") {

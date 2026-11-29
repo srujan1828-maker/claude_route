@@ -1,6 +1,6 @@
 /* Content script injected into gemini.google.com and chatgpt.com tabs. */
 (() => {
-  const SCRIPT_VERSION = "0.3.0";
+  const SCRIPT_VERSION = "0.3.1";
   if (window.__webchatBridgeContentVersion === SCRIPT_VERSION) {
     return;
   }
@@ -333,6 +333,7 @@
       .trim();
     if (!exp) return act.length === 0;
     if (act.length < Math.floor(exp.length * 0.9)) return false;
+    if (act.length > Math.max(Math.ceil(exp.length * 1.15), exp.length + 128)) return false;
     const expCompact = exp.replace(/\s+/g, " ");
     const actCompact = act.replace(/\s+/g, " ");
     const head = expCompact.slice(0, Math.min(48, expCompact.length));
@@ -371,14 +372,25 @@
   }
 
   function clearContentEditable(el) {
+    el.focus();
     selectAllContents(el);
     try {
       document.execCommand("delete", false, null);
     } catch {
       // ignore
     }
-    if ((el.textContent || "").trim().length > 0) {
-      el.replaceChildren();
+    el.replaceChildren();
+    if (el.classList) el.classList.add("ql-blank");
+    try {
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "deleteContentBackward",
+          data: null,
+        })
+      );
+    } catch {
+      // ignore
     }
   }
 

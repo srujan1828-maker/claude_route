@@ -339,7 +339,7 @@ def test_admin_controls_and_config(tmp_path: Path) -> None:
 
         cfg_get = client.get("/admin/config", headers=ADMIN_HEADERS)
         assert cfg_get.status_code == 200
-        assert cfg_get.json()["conversation_mode"] == "new_chat"
+        assert cfg_get.json()["conversation_mode"] == "reuse"
 
         cfg_put = client.put(
             "/admin/config",

@@ -48,7 +48,8 @@
         color: #94a3b8;
         margin-bottom: 4px;
       }
-      input,
+      input[type="text"],
+      input[type="password"],
       select {
         width: 100%;
         box-sizing: border-box;
@@ -58,6 +59,20 @@
         background: #1e293b;
         color: #f8fafc;
         font-size: 12px;
+      }
+      .checkbox-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+        font-size: 12px;
+        color: #e2e8f0;
+        cursor: pointer;
+      }
+      .checkbox-row input[type="checkbox"] {
+        width: auto;
+        margin: 0;
+        accent-color: #4f46e5;
       }
       .actions {
         display: grid;
@@ -122,6 +137,11 @@
         <option value="gemini">gemini (gemini.google.com)</option>
         <option value="chatgpt">chatgpt (chatgpt.com)</option>
       </select>
+    </label>
+
+    <label class="checkbox-row">
+      <input id="singleChat" type="checkbox" checked />
+      <span>Reuse one chat (never start New Chat per prompt)</span>
     </label>
 
     <div class="actions">

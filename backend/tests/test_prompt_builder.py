@@ -218,3 +218,5 @@ def test_build_prompt_compacts_history_and_huge_system_to_fit_budget() -> None:
     assert "SYSTEM_TAIL_RULE" in built.prompt_text
     assert "@@FIELD <param_name>@@" in built.prompt_text
     assert "batch independent Read/Write/Edit" in built.prompt_text
+    assert "AGENT MODE:" in built.prompt_text
+    assert "NEVER call Edit on a file unless you already read" in built.prompt_text

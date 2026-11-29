@@ -2,6 +2,7 @@ const connPill = document.getElementById("connPill");
 const backendUrlEl = document.getElementById("backendUrl");
 const apiKeyEl = document.getElementById("apiKey");
 const targetSiteEl = document.getElementById("targetSite");
+const singleChatEl = document.getElementById("singleChat");
 const statusMetaEl = document.getElementById("statusMeta");
 const saveBtn = document.getElementById("saveBtn");
 const openTabBtn = document.getElementById("openTabBtn");
@@ -17,7 +18,7 @@ function renderState(status) {
     connPill.className = "pill err";
   }
   const lines = [
-    `Site: ${status.targetSite || "-"}`,
+    `Extension: v${status.extVersion || "?"} | Site: ${status.targetSite || "-"}`,
     `Tab state: ${status.bridgeState || "unknown"}`,
   ];
   if (status.currentUrl) lines.push(`URL: ${status.currentUrl}`);
@@ -32,6 +33,7 @@ function refresh() {
     backendUrlEl.value = res.config.backendUrl || "";
     apiKeyEl.value = res.config.apiKey || "";
     targetSiteEl.value = res.config.targetSite || "gemini";
+    singleChatEl.checked = res.config.singleChat !== false;
     renderState(res.status);
   });
 }
@@ -43,6 +45,7 @@ saveBtn.addEventListener("click", () => {
       backendUrl: backendUrlEl.value.trim(),
       apiKey: apiKeyEl.value.trim(),
       targetSite: targetSiteEl.value,
+      singleChat: Boolean(singleChatEl.checked),
     },
     (res) => {
       if (res?.status) renderState(res.status);

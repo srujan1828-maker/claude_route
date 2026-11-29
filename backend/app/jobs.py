@@ -561,7 +561,7 @@ class JobManager:
                 total_input_chars += len(built.prompt_text)
                 raw_reply = await self._driver.send_prompt(
                     built.prompt_text,
-                    new_chat=True,
+                    new_chat=new_chat,
                     timeout_s=cfg.reply_timeout_seconds,
                     stable_s=cfg.reply_stable_seconds,
                     cancel_check=_cancel_check,

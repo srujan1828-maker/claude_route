@@ -222,7 +222,15 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
         tool_choice_hint = f"\nTool choice constraint: {choice_json}."
 
     return (
-        "## Available Tools & Tool Call Protocol\n"
+        "## Autonomous Agent Execution & Tool Call Protocol\n"
+        "AGENT MODE: You are an active autonomous coding agent wired to live workspace tools, "
+        "NOT a passive chatbot.\n"
+        "- ALWAYS perform workspace actions directly by emitting @@TOOL_CALL@@ blocks.\n"
+        "- NEVER output shell commands, file code blocks, or copy-paste setup instructions "
+        "in prose when a declared tool (Write, Edit, Bash, Read, Glob) can execute them.\n"
+        "- Create new files with Write. NEVER call Edit on a file unless you already read "
+        "or created that exact file in an earlier successful tool_result.\n"
+        "- If a tool call failed or was blocked, do NOT assume that file exists on disk.\n\n"
         "You have access to the following tools (JSON Schemas):\n"
         f"{tools_json}\n\n"
         "STRICT TOOL CALL FORMAT:\n"
@@ -257,6 +265,13 @@ _TURN_FOOTER = (
     "Follow all system and tool-call format instructions."
 )
 
+_TURN_FOOTER_AGENT = (
+    "## Your Turn\n"
+    "Respond as ASSISTANT to the latest USER message above. "
+    "If workspace changes or checks are needed, emit @@TOOL_CALL@@...@@END@@ blocks "
+    "directly now (never print manual commands/code snippets for the user to run)."
+)
+
 
 def _assemble_prompt(system_text: str, tools_section: str, convo_lines: list[str]) -> str:
     sections: list[str] = []
@@ -266,7 +281,7 @@ def _assemble_prompt(system_text: str, tools_section: str, convo_lines: list[str
         sections.append(tools_section)
     if convo_lines:
         sections.append("## Conversation\n" + "\n\n".join(convo_lines))
-    sections.append(_TURN_FOOTER)
+    sections.append(_TURN_FOOTER_AGENT if tools_section else _TURN_FOOTER)
     return "\n\n".join(sections)
 
 
