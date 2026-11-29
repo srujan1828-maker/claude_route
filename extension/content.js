@@ -303,7 +303,12 @@
   }
 
   function populateParagraphsFragment(el, text) {
-    const lines = String(text || "").split(/\r?\n/);
+    const rawLines = String(text || "").split(/\r?\n/);
+    // Keep DOM paragraph count bounded so Quill processes large prompts in <50ms.
+    const lines =
+      rawLines.length > 250
+        ? String(text || "").split(/\r?\n\r?\n/)
+        : rawLines;
     const frag = document.createDocumentFragment();
     for (const line of lines) {
       const p = document.createElement("p");
@@ -392,18 +397,20 @@
       // Continue to Strategy 3
     }
 
-    // Strategy 3: execCommand fallback
-    try {
-      clearContentEditable(el);
-      const inserted = document.execCommand("insertText", false, text);
-      await sleep(80);
-      if (inserted && editorMatchesPrompt(el, text)) {
-        if (el.classList) el.classList.remove("ql-blank");
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-        return;
+    // Strategy 3: execCommand fallback (only for small prompts; large prompts hang Quill)
+    if (text.length <= 2000) {
+      try {
+        clearContentEditable(el);
+        const inserted = document.execCommand("insertText", false, text);
+        await sleep(80);
+        if (inserted && editorMatchesPrompt(el, text)) {
+          if (el.classList) el.classList.remove("ql-blank");
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+      } catch {
+        // Fallback below
       }
-    } catch {
-      // Fallback below
     }
 
     populateParagraphsFragment(el, text);

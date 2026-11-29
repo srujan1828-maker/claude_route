@@ -175,7 +175,7 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
         }
         for t in tools
     ]
-    tools_json = json.dumps(tool_specs, indent=2, ensure_ascii=False)
+    tools_json = json.dumps(tool_specs, separators=(",", ":"), ensure_ascii=False)
 
     tool_choice_hint = ""
     tool_choice = getattr(request, "tool_choice", None)
@@ -222,7 +222,9 @@ def build_prompt(
 
     convo_lines: list[str] = []
     for msg in request.messages:
-        role_label = "USER" if msg.role == "user" else "ASSISTANT"
+        role_label = "USER" if msg.role == "user" else (
+            "ASSISTANT" if msg.role == "assistant" else msg.role.upper()
+        )
         body = _flatten_message_content(msg.content, max_tool_result_chars)
         convo_lines.append(f"### {role_label}\n{body}")
 

@@ -23,7 +23,7 @@ class ToolDef(BaseModel):
 
 
 class MessageInput(BaseModel):
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "system", "developer"]
     content: str | list[dict[str, Any]]
 
 
