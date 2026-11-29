@@ -170,8 +170,8 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
     tool_specs = [
         {
             "name": t.name,
-            "description": t.description,
-            "input_schema": t.input_schema,
+            "description": t.description or "",
+            "input_schema": t.input_schema or {"type": "object", "properties": {}},
         }
         for t in tools
     ]

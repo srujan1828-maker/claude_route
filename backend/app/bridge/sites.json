@@ -68,11 +68,12 @@
       "textarea[aria-label*='prompt' i]"
     ],
     "send_button": [
-      "button.send-button:not([aria-disabled='true'])",
-      "button[aria-label='Send message']",
-      "button[aria-label='Submit']",
-      "button[data-testid='send-button']",
-      "button:has(mat-icon[data-mat-icon-name='send'])"
+      "button.send-button:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label='Send message']:not([disabled]):not([aria-disabled='true'])",
+      "button[aria-label='Submit']:not([disabled]):not([aria-disabled='true'])",
+      "button[data-testid='send-button']:not([disabled]):not([aria-disabled='true'])",
+      "button:has(mat-icon[data-mat-icon-name='send']):not([disabled]):not([aria-disabled='true'])",
+      "button:has(mat-icon[fonticon='send']):not([disabled]):not([aria-disabled='true'])"
     ],
     "new_chat_button": [
       "a[href='/app'][aria-label*='New chat' i]",
@@ -82,10 +83,13 @@
       "a[href='/app']"
     ],
     "stop_button": [
+      "button[aria-label*='Stop' i]",
       "button[aria-label='Stop response']",
       "button[aria-label='Stop generating']",
       "button.send-button.stop",
       "button:has(mat-icon[data-mat-icon-name='stop'])",
+      "button:has(mat-icon[fonticon='stop'])",
+      "button:has(mat-icon[fonticon='stop_circle'])",
       "[data-testid='stop-button']"
     ],
     "assistant_message": [

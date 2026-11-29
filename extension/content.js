@@ -131,12 +131,23 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function findVisible(selectors) {
+  function isElementEnabled(el) {
+    if (!el) return false;
+    if (el.disabled) return false;
+    const ariaDisabled = (el.getAttribute("aria-disabled") || "").toLowerCase();
+    if (ariaDisabled === "true") return false;
+    const dataDisabled = (el.getAttribute("data-disabled") || "").toLowerCase();
+    if (dataDisabled === "true") return false;
+    return true;
+  }
+
+  function findVisible(selectors, opts = {}) {
     if (!Array.isArray(selectors)) return null;
+    const requireEnabled = Boolean(opts.requireEnabled);
     for (const sel of selectors) {
       const matches = querySelectorAllCompat(sel);
       for (const el of matches) {
-        if (isVisible(el)) {
+        if (isVisible(el) && (!requireEnabled || isElementEnabled(el))) {
           return { el, selector: sel };
         }
       }
@@ -144,10 +155,10 @@
     return null;
   }
 
-  async function waitForVisible(selectors, timeoutMs) {
+  async function waitForVisible(selectors, timeoutMs, opts = {}) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const found = findVisible(selectors);
+      const found = findVisible(selectors, opts);
       if (found) return found;
       await sleep(100);
     }
@@ -226,7 +237,110 @@
     };
   }
 
-  function insertPrompt(el, text) {
+  function readEditorText(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === "textarea" || tag === "input") {
+      return String(el.value || "");
+    }
+    return String(el.innerText || el.textContent || "");
+  }
+
+  function editorMatchesPrompt(el, expectedText) {
+    const exp = String(expectedText || "").replace(/\r\n/g, "\n").trim();
+    const act = readEditorText(el)
+      .replace(/\r\n/g, "\n")
+      .replace(/\u00a0/g, " ")
+      .trim();
+    if (!exp) return act.length === 0;
+    if (act.length < Math.floor(exp.length * 0.9)) return false;
+    const expCompact = exp.replace(/\s+/g, " ");
+    const actCompact = act.replace(/\s+/g, " ");
+    const head = expCompact.slice(0, Math.min(48, expCompact.length));
+    const tail = expCompact.slice(-Math.min(48, expCompact.length));
+    return actCompact.includes(head) && actCompact.includes(tail);
+  }
+
+  function selectAllContents(el) {
+    el.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // ignore selection errors
+    }
+  }
+
+  function collapseSelectionToEnd(el) {
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function clearContentEditable(el) {
+    selectAllContents(el);
+    try {
+      document.execCommand("delete", false, null);
+    } catch {
+      // ignore
+    }
+    if ((el.textContent || "").trim().length > 0) {
+      el.replaceChildren();
+    }
+  }
+
+  function populateParagraphsFragment(el, text) {
+    const lines = String(text || "").split(/\r?\n/);
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const p = document.createElement("p");
+      if (line.length > 0) {
+        p.textContent = line;
+      } else {
+        p.appendChild(document.createElement("br"));
+      }
+      frag.appendChild(p);
+    }
+    el.replaceChildren(frag);
+    if (el.classList) el.classList.remove("ql-blank");
+    collapseSelectionToEnd(el);
+    try {
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertFromPaste",
+          data: null,
+        })
+      );
+    } catch {
+      // ignore if beforeinput unsupported
+    }
+    el.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        inputType: "insertFromPaste",
+        data: null,
+      })
+    );
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Process" }));
+  }
+
+  async function insertPrompt(el, text) {
     el.focus();
     const tag = el.tagName.toLowerCase();
     if (tag === "textarea" || tag === "input") {
@@ -245,12 +359,45 @@
       return;
     }
 
-    // Rich contenteditable (e.g. Gemini Quill editor or ChatGPT ProseMirror)
+    // Strategy 1: Synthetic paste event (native path for Quill / ProseMirror when honored)
     try {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
+      clearContentEditable(el);
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const pasteEvt = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      el.dispatchEvent(pasteEvt);
+      await sleep(100);
+      if (editorMatchesPrompt(el, text)) {
+        if (el.classList) el.classList.remove("ql-blank");
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return;
+      }
+    } catch {
+      // Continue to Strategy 2
+    }
+
+    // Strategy 2: Structured <p> DocumentFragment + InputEvent (fast & avoids execCommand newline truncation)
+    try {
+      clearContentEditable(el);
+      populateParagraphsFragment(el, text);
+      await sleep(100);
+      if (editorMatchesPrompt(el, text)) {
+        return;
+      }
+    } catch {
+      // Continue to Strategy 3
+    }
+
+    // Strategy 3: execCommand fallback
+    try {
+      clearContentEditable(el);
       const inserted = document.execCommand("insertText", false, text);
-      if (inserted && (el.innerText || el.textContent || "").trim().length > 0) {
+      await sleep(80);
+      if (inserted && editorMatchesPrompt(el, text)) {
         if (el.classList) el.classList.remove("ql-blank");
         el.dispatchEvent(new Event("change", { bubbles: true }));
         return;
@@ -259,10 +406,8 @@
       // Fallback below
     }
 
-    el.textContent = text;
-    if (el.classList) el.classList.remove("ql-blank");
-    el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    populateParagraphsFragment(el, text);
+    await sleep(80);
   }
 
   function sleep(ms) {
@@ -287,6 +432,7 @@
           if (count === 0) break;
           await sleep(50);
         }
+        await sleep(250);
       }
     }
 
@@ -309,16 +455,28 @@
       siteConfig.assistant_message
     );
 
-    insertPrompt(promptHit.el, prompt);
-    await sleep(100);
+    await insertPrompt(promptHit.el, prompt);
+    await sleep(150);
 
-    const sendHit = await waitForVisible(siteConfig.send_button, 5000);
+    const insertedLen = readEditorText(promptHit.el).trim().length;
+    if (prompt.trim().length > 0 && insertedLen === 0) {
+      return {
+        ok: false,
+        bridge_state: "error",
+        selector: "prompt_input",
+        error: `Prompt insertion left editor empty (expected ${prompt.length} chars).`,
+      };
+    }
+
+    const sendHit = await waitForVisible(siteConfig.send_button, 5000, {
+      requireEnabled: true,
+    });
     if (!sendHit) {
       return {
         ok: false,
         bridge_state: "error",
         selector: "send_button",
-        error: "Could not find visible/enabled send_button after inserting prompt.",
+        error: `Could not find visible/enabled send_button after inserting prompt (${insertedLen}/${prompt.length} chars).`,
       };
     }
     sendHit.el.click();
@@ -354,7 +512,7 @@
           ok: false,
           bridge_state: "error",
           is_timeout: true,
-          error: `Timed out after ${timeoutS}s waiting for webchat reply.`,
+          error: `Timed out after ${timeoutS}s waiting for webchat reply (sawStop=${sawStop}, sawNewMessage=${sawNewMessage}, lastTextLen=${lastText.length}).`,
         };
       }
 

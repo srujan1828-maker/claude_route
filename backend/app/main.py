@@ -432,6 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
             for err in exc.errors()[:5]
         )
+        logger.warning("Validation error on %s (%s): %s", request.url.path, status_code, details)
         return anthropic_error(status_code, "invalid_request_error", details or "Invalid request")
 
     @app.exception_handler(Exception)
