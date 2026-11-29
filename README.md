@@ -84,7 +84,7 @@ Run the complete stack locally with the built-in deterministic mock chat server 
 
 ---
 
-### Option B: Bare Local Python + Next.js (No Docker)
+### Option B: Bare Local Python + Next.js (No Docker — Mock, ChatGPT, or Gemini)
 
 1. **Create and activate Python venv, install dependencies & Chromium:**
 
@@ -97,33 +97,44 @@ Run the complete stack locally with the built-in deterministic mock chat server 
    playwright install chromium
    ```
 
-2. **Start the local mock chat site (Terminal 1, with `backend/.venv` activated):**
+2. **One-command local runner (`scripts/run_local.py`):**
 
-   ```bash
-   cd backend
-   # Activate venv first (source .venv/bin/activate or .\.venv\Scripts\Activate.ps1)
-   # Or run .venv/bin/python (Linux/macOS) / .\.venv\Scripts\python.exe (Windows)
-   python scripts/mock_chat_site.py
-   ```
+   - **Local Mock Mode + Dashboard:**
+     ```bash
+     cd backend
+     python scripts/run_local.py --site mock --with-frontend
+     ```
+   - **Local Gemini (`gemini.google.com`) or ChatGPT (`chatgpt.com`) + Dashboard:**
+     Opens a visible Chromium window on your machine so you can sign in directly (saved in `backend/data/profile`) without Docker or noVNC:
+     ```bash
+     cd backend
+     python scripts/run_local.py --site gemini --with-frontend
+     # or: python scripts/run_local.py --site chatgpt --with-frontend
+     ```
+   You can also switch between `chatgpt`, `gemini`, and `mock` anytime from the **Controls → Runtime Configuration → Target Site** dropdown in the dashboard.
 
-3. **Start the FastAPI backend in mock mode (Terminal 2, with `backend/.venv` activated):**
+3. **Or start processes manually in separate terminals:**
 
-   ```bash
-   cd backend
-   # Activate venv first (source .venv/bin/activate or .\.venv\Scripts\Activate.ps1)
-   cp .env.example .env
-   # Set MOCK_MODE=true, HEADLESS=true, DATA_DIR=./data in backend/.env
-   uvicorn app.main:app --host 0.0.0.0 --port 8000
-   ```
-
-4. **Start the Next.js Admin Dashboard (Terminal 3):**
-
-   ```bash
-   cd frontend
-   cp .env.example .env.local
-   npm install
-   npm run dev
-   ```
+   - **Terminal 1 (only for `MOCK_MODE=true`):**
+     ```bash
+     cd backend
+     # Activate venv first (source .venv/bin/activate or .\.venv\Scripts\Activate.ps1)
+     python scripts/mock_chat_site.py
+     ```
+   - **Terminal 2 (Backend):**
+     ```bash
+     cd backend
+     # Activate venv first, then set MOCK_MODE=true (or TARGET_SITE=gemini), HEADLESS=true/false, DATA_DIR=./data in .env
+     cp .env.example .env
+     uvicorn app.main:app --host 0.0.0.0 --port 8000
+     ```
+   - **Terminal 3 (Dashboard):**
+     ```bash
+     cd frontend
+     cp .env.example .env.local
+     npm install
+     npm run dev
+     ```
 
 ---
 

@@ -306,6 +306,15 @@ class JobManager:
                 return dict(self._driver.get_state())
             return {}
 
+    async def switch_target_site(self, target_site: str) -> dict[str, Any]:
+        """Switch the driver target site safely under the browser lock."""
+        async with self._browser_lock:
+            if hasattr(self._driver, "switch_target_site"):
+                return dict(await self._driver.switch_target_site(target_site))
+            if hasattr(self._driver, "get_state"):
+                return dict(self._driver.get_state())
+            return {}
+
     def cancel(self, job_id: str) -> bool:
         """Cancel a queued or currently running job by ID."""
         job = self._jobs.get(job_id)

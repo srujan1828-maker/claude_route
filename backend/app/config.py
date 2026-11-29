@@ -108,6 +108,7 @@ class RuntimeConfigManager:
                 conversation_mode=settings.CONVERSATION_MODE,
                 log_full_prompts=settings.LOG_FULL_PROMPTS,
                 max_tool_result_chars=settings.MAX_TOOL_RESULT_CHARS,
+                target_site=settings.TARGET_SITE,
             )
         else:
             self._config = RuntimeConfig()
@@ -119,6 +120,9 @@ class RuntimeConfigManager:
                 self._apply_patch(patch)
             except Exception:
                 logger.warning("Ignoring unreadable runtime config override file")
+
+        if settings is not None and settings.MOCK_MODE:
+            self._config = self._config.model_copy(update={"target_site": "mock"})
 
     def _apply_patch(self, patch: RuntimeConfigPatch) -> None:
         updates = patch.model_dump(exclude_none=True)

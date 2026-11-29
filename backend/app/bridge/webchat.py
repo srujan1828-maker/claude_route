@@ -109,6 +109,40 @@ class WebChatDriver:
         self._last_error: str | None = None
         self._op_lock = asyncio.Lock()
 
+    def list_available_sites(self) -> list[str]:
+        """Return configured site names from sites.json (excluding template)."""
+        configs = load_site_configs(self.data_dir, self._explicit_sites_path)
+        return sorted(name for name in configs if name != "template")
+
+    async def switch_target_site(self, target_site: str) -> dict[str, Any]:
+        """Switch active site profile, reload selectors, and navigate if running."""
+        async with self._op_lock:
+            configs = load_site_configs(self.data_dir, self._explicit_sites_path)
+            if target_site not in configs or target_site == "template":
+                raise ValueError(f"Unknown target site '{target_site}' in sites.json")
+
+            prev_site = self.target_site
+            self.target_site = target_site
+            self._reload_site_config()
+
+            if self._browser_alive() and self._page is not None and self.target_url:
+                try:
+                    await self._page.goto(
+                        self.target_url, wait_until="domcontentloaded", timeout=30000
+                    )
+                except Exception as exc:
+                    msg = f"Failed to navigate to {self.target_url}: {exc}"
+                    logger.warning(msg)
+                    self._set_state("error", msg)
+                    await self._emit_state_changed("error", msg)
+                    return self.get_state()
+                await self._check_health_unlocked()
+            elif prev_site != target_site:
+                await self._emit_state_changed(
+                    self._bridge_state, f"Switched target site to {target_site}"
+                )
+            return self.get_state()
+
     def _reload_site_config(self) -> None:
         configs = load_site_configs(self.data_dir, self._explicit_sites_path)
         if self.target_site not in configs:
@@ -488,10 +522,13 @@ class WebChatDriver:
         await prompt_loc.evaluate(
             """(el, value) => {
                 el.focus();
-                if ('value' in el) {
+                if ('value' in el && typeof el.value === 'string') {
                     el.value = value;
                 } else {
                     el.textContent = value;
+                    if (el.classList) {
+                        el.classList.remove('ql-blank');
+                    }
                 }
                 el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));

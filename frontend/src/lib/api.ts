@@ -4,6 +4,7 @@ import type {
   LogRecord,
   PaginatedRequests,
   RuntimeConfig,
+  SitesResponse,
   StatsResponse,
   TestConnectionResult,
 } from "./types";
@@ -164,6 +165,10 @@ export async function runTestConnection(): Promise<TestConnectionResult> {
 
 export async function fetchRuntimeConfig(): Promise<RuntimeConfig> {
   return bridgeFetch<RuntimeConfig>("config");
+}
+
+export async function fetchSites(): Promise<SitesResponse> {
+  return bridgeFetch<SitesResponse>("sites");
 }
 
 export async function updateRuntimeConfig(

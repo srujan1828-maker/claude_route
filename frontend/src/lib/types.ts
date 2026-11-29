@@ -39,6 +39,7 @@ export interface AdminStatus {
   drive_sync: StorageSyncStatus;
   version: string;
   mock_mode?: boolean;
+  target_site?: string;
 }
 
 export interface RequestSummary {
@@ -115,6 +116,12 @@ export interface RuntimeConfig {
   conversation_mode: ConversationMode;
   log_full_prompts: boolean;
   max_tool_result_chars: number;
+  target_site?: string;
+}
+
+export interface SitesResponse {
+  sites: string[];
+  active: string;
 }
 
 export interface BridgeEvent {

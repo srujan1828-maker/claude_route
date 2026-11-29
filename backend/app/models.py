@@ -86,6 +86,7 @@ class RuntimeConfig(BaseModel):
     conversation_mode: ConversationMode = "new_chat"
     log_full_prompts: bool = False
     max_tool_result_chars: int = Field(default=12000, ge=500, le=200000)
+    target_site: str = "chatgpt"
 
 
 class RuntimeConfigPatch(BaseModel):
@@ -94,6 +95,7 @@ class RuntimeConfigPatch(BaseModel):
     conversation_mode: ConversationMode | None = None
     log_full_prompts: bool | None = None
     max_tool_result_chars: int | None = Field(default=None, ge=500, le=200000)
+    target_site: str | None = None
 
 
 class CurrentJobInfo(BaseModel):
@@ -126,6 +128,7 @@ class AdminStatusResponse(BaseModel):
     drive_sync: StorageSyncStatus
     version: str
     mock_mode: bool = False
+    target_site: str | None = None
 
 
 class BridgeEvent(BaseModel):

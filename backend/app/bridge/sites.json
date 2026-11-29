@@ -57,6 +57,67 @@
       "div.text-token-text-error:not([data-message-author-role] *)"
     ]
   },
+  "gemini": {
+    "url": "https://gemini.google.com/app",
+    "prompt_input": [
+      "rich-textarea div.ql-editor[contenteditable='true']",
+      "rich-textarea div[contenteditable='true']",
+      "div.ql-editor[contenteditable='true'][role='textbox']",
+      "div[contenteditable='true'][aria-label*='prompt' i]",
+      "div[contenteditable='true'][role='textbox']",
+      "textarea[aria-label*='prompt' i]"
+    ],
+    "send_button": [
+      "button.send-button:not([aria-disabled='true'])",
+      "button[aria-label='Send message']",
+      "button[aria-label='Submit']",
+      "button[data-testid='send-button']",
+      "button:has(mat-icon[data-mat-icon-name='send'])"
+    ],
+    "new_chat_button": [
+      "a[href='/app'][aria-label*='New chat' i]",
+      "button[aria-label*='New chat' i]",
+      "a[aria-label*='New chat' i]",
+      "[data-test-id='new-chat-button'] button",
+      "a[href='/app']"
+    ],
+    "stop_button": [
+      "button[aria-label='Stop response']",
+      "button[aria-label='Stop generating']",
+      "button.send-button.stop",
+      "button:has(mat-icon[data-mat-icon-name='stop'])",
+      "[data-testid='stop-button']"
+    ],
+    "assistant_message": [
+      "model-response message-content .markdown",
+      "model-response message-content",
+      "model-response .model-response-text",
+      ".response-container .markdown",
+      "model-response"
+    ],
+    "logged_out_indicator": [
+      "a[aria-label='Sign in']",
+      "a[href*='accounts.google.com/ServiceLogin']",
+      "button:has-text('Sign in'):not(model-response *):not(user-query *)",
+      "a:has-text('Sign in to Gemini')"
+    ],
+    "captcha_indicator": [
+      "iframe[src*='google.com/recaptcha']",
+      "iframe[title*='reCAPTCHA']",
+      "#captcha-form",
+      "[role='dialog']:has-text('Verify it\\'s you')"
+    ],
+    "rate_limit_indicator": [
+      "[role='alert']:has-text('reached your limit')",
+      "[role='alert']:has-text('Too many requests')",
+      ".error-banner:has-text('limit')"
+    ],
+    "error_indicator": [
+      "[role='alert']:has-text('Something went wrong')",
+      "snack-bar-container:has-text('Something went wrong')",
+      ".error-message:not(model-response *):not(user-query *)"
+    ]
+  },
   "mock": {
     "url": "http://127.0.0.1:8099/",
     "prompt_input": [

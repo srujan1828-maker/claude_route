@@ -15,6 +15,7 @@ import {
   BridgeApiError,
   fetchRuntimeConfig,
   fetchScreenshotBlob,
+  fetchSites,
   forceSync,
   pauseQueue,
   restartBrowser,
@@ -60,6 +61,11 @@ export function ControlsTab({
   });
   const [configLoading, setConfigLoading] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [availableSites, setAvailableSites] = useState<string[]>([
+    "chatgpt",
+    "gemini",
+    "mock",
+  ]);
 
   const syncDraftFromConfig = (cfg: RuntimeConfig) => {
     setConfig(cfg);
@@ -73,7 +79,13 @@ export function ControlsTab({
   const loadConfig = useCallback(async () => {
     setConfigLoading(true);
     try {
-      const data = await fetchRuntimeConfig();
+      const [data, sitesRes] = await Promise.all([
+        fetchRuntimeConfig(),
+        fetchSites().catch(() => null),
+      ]);
+      if (sitesRes?.sites?.length) {
+        setAvailableSites(sitesRes.sites);
+      }
       syncDraftFromConfig(data);
     } catch (err) {
       onError(err);
@@ -238,6 +250,7 @@ export function ControlsTab({
     try {
       const updated = await updateRuntimeConfig(payload);
       syncDraftFromConfig(updated);
+      onRefreshStatus();
       showOk("Runtime configuration saved.");
     } catch (err) {
       onError(err);
@@ -535,6 +548,41 @@ export function ControlsTab({
                   </select>
                 </label>
 
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Target Site
+                  </span>
+                  <select
+                    value={config.target_site ?? status?.target_site ?? "chatgpt"}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        target_site: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    {Array.from(
+                      new Set([
+                        ...availableSites,
+                        ...(config.target_site ? [config.target_site] : []),
+                      ])
+                    ).map((site) => (
+                      <option key={site} value={site}>
+                        {site === "chatgpt"
+                          ? "chatgpt (chatgpt.com)"
+                          : site === "gemini"
+                            ? "gemini (gemini.google.com)"
+                            : site === "mock"
+                              ? "mock (local mock site)"
+                              : site}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
                 <label className="block space-y-1">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
                     Max Tool Result Chars

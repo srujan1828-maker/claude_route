@@ -18,6 +18,7 @@ const ALLOWED_FIRST_SEGMENTS = new Set([
   "screenshot",
   "cancel",
   "config",
+  "sites",
   "connection",
   "keys",
 ]);

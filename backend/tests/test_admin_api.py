@@ -25,15 +25,23 @@ class FakeDriver:
         self.browser_alive = True
         self.last_error: str | None = None
         self.restart_called = 0
+        self.target_site = "mock"
 
     def get_state(self) -> dict[str, Any]:
         return {
             "bridge_state": self.bridge_state,
             "browser_alive": self.browser_alive,
             "last_error": self.last_error,
-            "target_site": "mock",
+            "target_site": self.target_site,
             "current_url": "http://127.0.0.1:8099",
         }
+
+    def list_available_sites(self) -> list[str]:
+        return ["chatgpt", "gemini", "mock"]
+
+    async def switch_target_site(self, target_site: str) -> dict[str, Any]:
+        self.target_site = target_site
+        return self.get_state()
 
     async def restart(self) -> None:
         self.restart_called += 1
@@ -83,6 +91,9 @@ class FakeJobManager:
         self.restart_browser_called += 1
         await self._driver.restart()
         return self._driver.get_state()
+
+    async def switch_target_site(self, target_site: str) -> dict[str, Any]:
+        return await self._driver.switch_target_site(target_site)
 
     def cancel(self, job_id: str) -> bool:
         self.cancelled_ids.append(job_id)
@@ -333,11 +344,25 @@ def test_admin_controls_and_config(tmp_path: Path) -> None:
         cfg_put = client.put(
             "/admin/config",
             headers=ADMIN_HEADERS,
-            json={"reply_timeout_seconds": 300, "log_full_prompts": True},
+            json={"reply_timeout_seconds": 300, "log_full_prompts": True, "target_site": "gemini"},
         )
         assert cfg_put.status_code == 200
         assert cfg_put.json()["reply_timeout_seconds"] == 300
         assert cfg_put.json()["log_full_prompts"] is True
+        assert cfg_put.json()["target_site"] == "gemini"
+        assert app.state.driver.target_site == "gemini"
+
+        sites_resp = client.get("/admin/sites", headers=ADMIN_HEADERS)
+        assert sites_resp.status_code == 200
+        assert "gemini" in sites_resp.json()["sites"]
+        assert sites_resp.json()["active"] == "gemini"
+
+        bad_site = client.put(
+            "/admin/config",
+            headers=ADMIN_HEADERS,
+            json={"target_site": "nonexistent_site"},
+        )
+        assert bad_site.status_code == 400
         recent = app.state.event_bus.recent(5)
         assert any(ev.type == "config_updated" for ev in recent)
 

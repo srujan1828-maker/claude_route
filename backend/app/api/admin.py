@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.auth import AnthropicHTTPException, KeyManager, require_admin_key
-from app.bridge.webchat import BrowserUnavailableError
+from app.bridge.webchat import BrowserUnavailableError, load_site_configs
 from app.config import RuntimeConfigManager, Settings
 from app.models import AdminStatusResponse, LogRecord, RuntimeConfig, RuntimeConfigPatch
 
@@ -64,6 +64,7 @@ async def get_status(request: Request) -> AdminStatusResponse:
         drive_sync=sync_status,
         version=settings.VERSION,
         mock_mode=settings.MOCK_MODE,
+        target_site=driver_state.get("target_site"),
     )
 
 
@@ -206,6 +207,20 @@ async def cancel_job(request: Request, job_id: str) -> dict[str, Any]:
     return {"cancelled": bool(cancelled), "job_id": job_id}
 
 
+@router.get("/sites")
+async def list_target_sites(request: Request) -> dict[str, Any]:
+    """Return available target site profiles from sites.json and the active target."""
+    settings: Settings = _get_state(request, "settings")
+    driver = _get_state(request, "driver")
+    if hasattr(driver, "list_available_sites"):
+        sites = list(driver.list_available_sites())
+    else:
+        configs = load_site_configs(settings.DATA_DIR)
+        sites = sorted(name for name in configs if name != "template")
+    active = str(driver.get_state().get("target_site", settings.TARGET_SITE))
+    return {"sites": sites, "active": active}
+
+
 @router.get("/config", response_model=RuntimeConfig)
 async def get_runtime_config(request: Request) -> RuntimeConfig:
     """Return current runtime-mutable bridge configuration."""
@@ -219,9 +234,29 @@ async def update_runtime_config(
     patch: RuntimeConfigPatch,
 ) -> RuntimeConfig:
     """Update runtime-mutable bridge configuration and emit an SSE event."""
+    settings: Settings = _get_state(request, "settings")
     runtime_config: RuntimeConfigManager = _get_state(request, "runtime_config")
     event_bus = _get_state(request, "event_bus")
+    driver = _get_state(request, "driver")
+    job_manager = getattr(request.app.state, "job_manager", None)
+
+    if patch.target_site is not None:
+        configs = load_site_configs(settings.DATA_DIR)
+        if patch.target_site not in configs or patch.target_site == "template":
+            raise AnthropicHTTPException(
+                400,
+                "invalid_request_error",
+                f"Unknown target_site '{patch.target_site}'",
+            )
+
     updated = runtime_config.update(patch)
+    current_site = str(driver.get_state().get("target_site", ""))
+    if patch.target_site is not None and patch.target_site != current_site:
+        if job_manager is not None and hasattr(job_manager, "switch_target_site"):
+            await _maybe_await(job_manager.switch_target_site(updated.target_site))
+        elif hasattr(driver, "switch_target_site"):
+            await _maybe_await(driver.switch_target_site(updated.target_site))
+
     await event_bus.emit("config_updated", updated.model_dump())
     return updated
 

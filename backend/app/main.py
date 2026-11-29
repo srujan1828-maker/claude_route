@@ -313,6 +313,7 @@ def _build_lifespan(settings: Settings):
             app.state.driver = WebChatDriver(
                 settings=settings,
                 data_dir=settings.DATA_DIR,
+                target_site=runtime_config.get().target_site,
                 event_bus=event_bus,
             )
             owns_driver = True

@@ -421,3 +421,61 @@ async def test_start_mkdir_oserror_raises_browser_unavailable(
         ev == "state_changed" and data.get("bridge_state") == "error"
         for ev, data in bus.events
     )
+
+
+@pytest.mark.asyncio
+async def test_gemini_site_config_and_switch_target_site(
+    tmp_path: Path, mock_server: MockChatServer
+) -> None:
+    driver = WebChatDriver(
+        data_dir=tmp_path,
+        headless=True,
+        mock_mode=True,
+        mock_site_url=mock_server.url,
+    )
+    sites = driver.list_available_sites()
+    assert "chatgpt" in sites
+    assert "gemini" in sites
+    assert "mock" in sites
+
+    await driver.start()
+    try:
+        assert driver._page is not None
+        # Simulate Gemini Quill rich-textarea & model-response DOM locally
+        custom_sites = {
+            "gemini": {
+                "url": mock_server.url,
+                "prompt_input": ["rich-textarea div.ql-editor[contenteditable='true']"],
+                "send_button": ["button.send-button"],
+                "new_chat_button": ["a[aria-label='New chat']"],
+                "stop_button": ["button[aria-label='Stop response']"],
+                "assistant_message": ["model-response message-content .markdown"],
+                "logged_out_indicator": ["a[aria-label='Sign in']"],
+                "captcha_indicator": ["#captcha-form"],
+                "rate_limit_indicator": ["[role='alert']:has-text('Too many requests')"],
+                "error_indicator": ["[role='alert']:has-text('Something went wrong')"],
+            },
+            "mock": driver._site_config,
+        }
+        (tmp_path / "sites.json").write_text(json.dumps(custom_sites), encoding="utf-8")
+
+        state = await driver.switch_target_site("gemini")
+        assert state["target_site"] == "gemini"
+        assert driver.target_site == "gemini"
+
+        await driver._page.set_content(
+            """
+            <main>
+              <rich-textarea>
+                <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+              </rich-textarea>
+              <button class="send-button" type="button">Send</button>
+            </main>
+            """
+        )
+        assert await driver.check_health() == "ready"
+        prompt_loc = await driver._require_locator("prompt_input", timeout_ms=2000)
+        await driver._insert_prompt(prompt_loc, "Hello Gemini")
+        assert await prompt_loc.inner_text() == "Hello Gemini"
+    finally:
+        await driver.stop()

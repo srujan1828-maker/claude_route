@@ -156,6 +156,11 @@ export function OverviewTab({
                   Mock Mode
                 </span>
               )}
+              {status.target_site && (
+                <span className="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 font-mono text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                  Site: {status.target_site}
+                </span>
+              )}
               <span className="text-xs text-slate-500 dark:text-slate-400">
                 v{status.version}
               </span>

@@ -66,6 +66,7 @@ ENV=production
 DATA_DIR=/data
 HEADLESS=false
 MOCK_MODE=false
+# Set to "chatgpt" or "gemini" (you can also switch at runtime in the Controls tab)
 TARGET_SITE=chatgpt
 
 AGENT_API_KEY=sk-bridge-...
