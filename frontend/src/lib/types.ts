@@ -134,12 +134,20 @@ export type ProviderKind =
   | "webchat";
 
 export type ProviderPreset =
+  | "nvidia"
   | "grok"
   | "gemini"
+  | "deepseek"
   | "groq"
   | "openrouter"
   | "openai"
   | "anthropic"
+  | "mistral"
+  | "together"
+  | "fireworks"
+  | "cerebras"
+  | "perplexity"
+  | "ollama"
   | "custom"
   | "webchat";
 

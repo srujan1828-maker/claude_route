@@ -13,12 +13,20 @@ StorageBackendType = Literal["drive", "local", "s3"]
 StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence"]
 ProviderKind = Literal["openai_compatible", "gemini", "anthropic", "webchat"]
 ProviderPreset = Literal[
+    "nvidia",
     "grok",
     "gemini",
+    "deepseek",
     "groq",
     "openrouter",
     "openai",
     "anthropic",
+    "mistral",
+    "together",
+    "fireworks",
+    "cerebras",
+    "perplexity",
+    "ollama",
     "custom",
     "webchat",
 ]

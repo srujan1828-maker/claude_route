@@ -48,12 +48,20 @@ const STATUS_BADGE: Record<string, string> = {
 };
 
 const PRESET_ORDER: ProviderPreset[] = [
+  "nvidia",
   "grok",
   "gemini",
+  "deepseek",
   "groq",
   "openrouter",
   "openai",
   "anthropic",
+  "mistral",
+  "together",
+  "fireworks",
+  "cerebras",
+  "perplexity",
+  "ollama",
   "custom",
   "webchat",
 ];
@@ -76,11 +84,11 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
   } | null>(null);
 
   // Add Provider Form
-  const [preset, setPreset] = useState<ProviderPreset>("grok");
-  const [name, setName] = useState("xAI Grok");
+  const [preset, setPreset] = useState<ProviderPreset>("nvidia");
+  const [name, setName] = useState("NVIDIA NIM");
   const [kind, setKind] = useState<ProviderKind>("openai_compatible");
-  const [baseUrl, setBaseUrl] = useState("https://api.x.ai/v1");
-  const [model, setModel] = useState("grok-3-mini");
+  const [baseUrl, setBaseUrl] = useState("https://integrate.api.nvidia.com/v1");
+  const [model, setModel] = useState("deepseek-ai/deepseek-v4.1-flash");
   const [apiKey, setApiKey] = useState("");
   const [tokenLimit, setTokenLimit] = useState("0");
   const [creating, setCreating] = useState(false);
@@ -675,7 +683,7 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
         <div className="mb-4 flex items-center gap-2">
           <Cpu className="h-4 w-4 text-indigo-500" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-            Add AI Provider API (Grok, Gemini, Groq, OpenRouter, OpenAI, Anthropic)
+            Add AI Provider API (NVIDIA NIM R1, Grok, Gemini, DeepSeek, Groq, OpenRouter &amp; More)
           </h2>
         </div>
 
@@ -732,6 +740,24 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
                 <option key={m} value={m} />
               ))}
             </datalist>
+            {(currentMeta?.suggested_models || []).length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-1">
+                {currentMeta.suggested_models.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setModel(m)}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      model === m
+                        ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200"
+                        : "border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
           </label>
 
           <label className="space-y-1">

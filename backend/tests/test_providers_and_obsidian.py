@@ -27,11 +27,130 @@ from app.storage.redaction import redact_secrets
 
 
 def test_redaction_masks_xai_groq_openrouter_keys() -> None:
-    sample = "keys: xai-1234567890abcdef gsk_abcdefghijklmnop sk-or-v1-1234567890abcdef"
+    sample = (
+        "keys: xai-1234567890abcdef nvapi-AbCdEf1234567890 "
+        "gsk_abcdefghijklmnop sk-or-v1-1234567890abcdef "
+        "pplx-1234567890abcdef fw_1234567890abcdef csk-1234567890abcdef"
+    )
     redacted = redact_secrets(sample)
     assert "xai-1234567890" not in redacted
+    assert "nvapi-AbCdEf123456" not in redacted
     assert "gsk_abcdefghijkl" not in redacted
     assert "sk-or-v1-1234567890" not in redacted
+    assert "pplx-1234567890" not in redacted
+    assert "fw_1234567890" not in redacted
+    assert "csk-1234567890" not in redacted
+
+
+def test_nvidia_nim_and_all_provider_presets_available() -> None:
+    from app.providers.store import PROVIDER_PRESETS
+
+    for expected in (
+        "nvidia",
+        "grok",
+        "gemini",
+        "deepseek",
+        "groq",
+        "openrouter",
+        "openai",
+        "anthropic",
+        "mistral",
+        "together",
+        "fireworks",
+        "cerebras",
+        "perplexity",
+        "ollama",
+        "custom",
+        "webchat",
+    ):
+        assert expected in PROVIDER_PRESETS
+
+    nim = PROVIDER_PRESETS["nvidia"]
+    assert nim["base_url"] == "https://integrate.api.nvidia.com/v1"
+    assert nim["default_model"] == "deepseek-ai/deepseek-v4.1-flash"
+    for slug in (
+        "deepseek-ai/deepseek-v4.1-flash",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "moonshotai/kimi-k3",
+        "minimaxai/minimax-m3.1-flash",
+        "minimaxai/minimax-m2.7",
+        "mistralai/mistral-large-3-675b-instruct-2512",
+        "qwen/qwen3.5-397b-a17b",
+        "deepseek-ai/deepseek-r1",
+    ):
+        assert slug in nim["suggested_models"]
+
+
+@pytest.mark.asyncio
+async def test_nvidia_nim_reasoning_think_stripping_and_tool_fallback(tmp_path: Path) -> None:
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    nim = pm.create(
+        ProviderCreateRequest(
+            name="NVIDIA NIM",
+            preset="nvidia",
+            kind="openai_compatible",
+            api_key="nvapi-SecretTestKey1234567890",
+        )
+    )
+    req = MessagesRequest(
+        system="You are an autonomous coding agent.",
+        messages=[MessageInput(role="user", content="Create index.html")],
+        tools=[
+            ToolDef(
+                name="Write",
+                description="Write file",
+                input_schema={
+                    "type": "object",
+                    "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["file_path", "content"],
+                },
+            )
+        ],
+    )
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _nim_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if "tools" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Tool calling is not supported for this model."}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<think>Planning index.html structure...</think>\n"
+                                '@@TOOL_CALL@@{"name":"Write","input":{"file_path":"index.html"}}\n'
+                                "@@FIELD content@@\n"
+                                "```html\n"
+                                "<h1>Hello</h1>\n"
+                                "```\n"
+                                "@@END@@"
+                            ),
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 45},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_nim_handler)) as client:
+        res = await execute_api_provider(pm.get(nim.id), req, client=client)  # type: ignore[arg-type]
+
+    assert len(seen_payloads) == 2
+    assert "tools" in seen_payloads[0]
+    assert "tools" not in seen_payloads[1]
+    assert res.stop_reason == "tool_use"
+    assert len(res.tool_calls) == 1
+    assert res.tool_calls[0]["name"] == "Write"
+    assert res.tool_calls[0]["input"] == {"file_path": "index.html", "content": "<h1>Hello</h1>"}
 
 
 def test_provider_manager_crud_masking_and_token_limit_exhaustion(tmp_path: Path) -> None:
@@ -644,11 +763,11 @@ async def test_anthropic_client_folds_system_developer_roles_and_probe_max_token
     assert isinstance(sent["messages"][2]["content"], list)
     assert "Mid developer instruction." in sent["messages"][2]["content"][0]["text"]
 
-    # Verify test_provider_connection uses max_tokens=256
+    # Verify test_provider_connection uses generous max_tokens (>=512) for reasoning models
     orig_exec = execute_api_provider
 
     async def _spy_exec(prov: Any, r: MessagesRequest, **kwargs: Any) -> Any:
-        assert r.max_tokens == 256
+        assert r.max_tokens >= 512
         async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
             return await orig_exec(prov, r, client=client, **kwargs)
 

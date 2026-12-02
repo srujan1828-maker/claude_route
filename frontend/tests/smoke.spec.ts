@@ -196,6 +196,17 @@ function startMockBackend(): Promise<{
           JSON.stringify({
             providers: ordered,
             presets: {
+              nvidia: {
+                label: "NVIDIA NIM",
+                kind: "openai_compatible",
+                base_url: "https://integrate.api.nvidia.com/v1",
+                default_model: "deepseek-ai/deepseek-v4.1-flash",
+                suggested_models: [
+                  "deepseek-ai/deepseek-v4.1-flash",
+                  "nvidia/nemotron-3-ultra-550b-a55b",
+                ],
+                requires_key: true,
+              },
               grok: {
                 label: "xAI Grok",
                 kind: "openai_compatible",
@@ -516,7 +527,7 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
       await page.getByRole("tab", { name: "AI Providers" }).click();
       await expect(page.getByText("WebChat Bridge (Browser)").first()).toBeVisible();
       await page.getByRole("button", { name: "Add Provider" }).click();
-      await expect(page.getByText('Added provider "xAI Grok" to failover chain.')).toBeVisible();
+      await expect(page.getByText('Added provider "NVIDIA NIM" to failover chain.')).toBeVisible();
 
       // Edit newly added provider (first in chain ahead of webchat-bridge)
       await page.getByRole("button", { name: "Edit" }).first().click();

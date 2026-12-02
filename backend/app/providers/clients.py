@@ -14,6 +14,7 @@ from app.bridge.prompt_builder import (
     _flatten_message_content,
     _flatten_system,
     _flatten_tool_result_content,
+    _format_tools_section,
 )
 from app.bridge.tool_protocol import parse_reply
 from app.models import MessagesRequest
@@ -244,6 +245,41 @@ def _to_openai_messages(
     return out
 
 
+_THINK_PREFIX_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_TOOLS_UNSUPPORTED_RE = re.compile(
+    r"(tool|function).*(not\s+support|unsupported|does\s+not\s+support|unrecognized|not\s+allowed)|"
+    r"(not\s+support|unsupported).*(tool|function)",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_think(text: str) -> str:
+    """Strip leading <think>...</think> reasoning block if non-empty output follows it."""
+    stripped = _THINK_PREFIX_RE.sub("", text, count=1).strip()
+    return stripped if stripped else text.strip()
+
+
+def _to_prompt_only_openai_messages(
+    request: MessagesRequest,
+    system_text: str,
+    max_tool_result_chars: int,
+) -> list[dict[str, Any]]:
+    """Convert request into prompt-only OpenAI messages with @@TOOL_CALL@@ instructions."""
+    tools_sec = _format_tools_section(request)
+    full_sys = "\n\n".join(part for part in (system_text, tools_sec) if part.strip())
+    out: list[dict[str, Any]] = []
+    if full_sys:
+        out.append({"role": "system", "content": full_sys})
+    for msg in request.messages:
+        role = "assistant" if msg.role == "assistant" else "user"
+        body = _flatten_message_content(msg.content, max_tool_result_chars)
+        if body:
+            out.append({"role": role, "content": body})
+    if not any(m["role"] == "user" for m in out):
+        out.append({"role": "user", "content": "Continue."})
+    return out
+
+
 async def _call_openai_compatible(
     provider: ProviderRecord,
     request: MessagesRequest,
@@ -281,21 +317,39 @@ async def _call_openai_compatible(
             for t in request.tools
         ]
 
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=timeout_s)
-    try:
-        resp = await http.post(url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
-        raise ProviderTransientError(
-            redact_secrets(f"{provider.name} timed out after {timeout_s}s.")
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise ProviderTransientError(
-            redact_secrets(f"{provider.name} connection error: {exc}")
-        ) from exc
-    finally:
-        if owns_client:
-            await http.aclose()
+    async def _send(req_payload: dict[str, Any]) -> httpx.Response:
+        owns_client = client is None
+        http = client or httpx.AsyncClient(timeout=timeout_s)
+        try:
+            return await http.post(url, headers=headers, json=req_payload)
+        except httpx.TimeoutException as exc:
+            raise ProviderTransientError(
+                redact_secrets(f"{provider.name} timed out after {timeout_s}s.")
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderTransientError(
+                redact_secrets(f"{provider.name} connection error: {exc}")
+            ) from exc
+        finally:
+            if owns_client:
+                await http.aclose()
+
+    resp = await _send(payload)
+    if (
+        resp.status_code in (400, 422)
+        and request.tools
+        and _TOOLS_UNSUPPORTED_RE.search(resp.text)
+    ):
+        fallback_payload: dict[str, Any] = {
+            "model": provider.model,
+            "messages": _to_prompt_only_openai_messages(
+                request, sys_text, max_tool_result_chars
+            ),
+            "max_tokens": min(int(request.max_tokens), 8192),
+        }
+        if request.temperature is not None:
+            fallback_payload["temperature"] = request.temperature
+        resp = await _send(fallback_payload)
 
     if resp.status_code >= 400:
         _raise_for_provider_http_error(provider, resp)
@@ -312,10 +366,12 @@ async def _call_openai_compatible(
             str(p.get("text", "")) if isinstance(p, dict) else str(p) for p in raw_content
         )
     text_reply = str(raw_content).strip()
+    native_tcs = msg_obj.get("tool_calls") or []
+    if not text_reply and not native_tcs and msg_obj.get("reasoning_content"):
+        text_reply = str(msg_obj["reasoning_content"]).strip()
 
     content_blocks: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
-    native_tcs = msg_obj.get("tool_calls") or []
 
     if native_tcs:
         if text_reply:
@@ -341,11 +397,12 @@ async def _call_openai_compatible(
         stop_reason = "tool_use"
         reply_summary = text_reply or f"[{len(tool_calls)} tool call(s)]"
     else:
-        parsed = parse_reply(text_reply, request.tools)
+        cleaned_reply = _strip_leading_think(text_reply)
+        parsed = parse_reply(cleaned_reply, request.tools)
         content_blocks = parsed.content_blocks
         tool_calls = parsed.tool_calls
         stop_reason = parsed.stop_reason
-        reply_summary = text_reply
+        reply_summary = cleaned_reply
 
     usage = data.get("usage") or {}
     in_tok = int(usage.get("prompt_tokens") or 0)
@@ -747,10 +804,10 @@ async def test_provider_connection(provider: ProviderRecord) -> dict[str, Any]:
 
     probe = MessagesRequest(
         model=provider.model or "web-bridge",
-        max_tokens=256,
+        max_tokens=512,
         messages=[MessageInput(role="user", content="Reply with OK.")],
     )
-    res = await execute_api_provider(provider, probe, timeout_s=20.0)
+    res = await execute_api_provider(provider, probe, timeout_s=30.0)
     return {
         "ok": True,
         "provider_id": provider.id,
