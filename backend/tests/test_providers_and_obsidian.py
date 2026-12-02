@@ -81,6 +81,11 @@ def test_nvidia_nim_and_all_provider_presets_available() -> None:
     ):
         assert slug in nim["suggested_models"]
 
+    gem = PROVIDER_PRESETS["gemini"]
+    assert gem["default_model"] == "gemini-4-neon"
+    for gslug in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon"):
+        assert gslug in gem["suggested_models"]
+
 
 @pytest.mark.asyncio
 async def test_nvidia_nim_reasoning_think_stripping_and_tool_fallback(tmp_path: Path) -> None:

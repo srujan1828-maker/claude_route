@@ -56,8 +56,14 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Google Gemini API",
         "kind": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "default_model": "gemini-2.5-flash",
-        "suggested_models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+        "default_model": "gemini-4-neon",
+        "suggested_models": [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-2.5-flash",
+        ],
         "requires_key": True,
     },
     "deepseek": {
