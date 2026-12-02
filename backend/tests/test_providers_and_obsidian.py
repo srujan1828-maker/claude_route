@@ -1060,3 +1060,122 @@ async def test_410_gone_marks_provider_exhausted_until_model_updated(
         assert revived.last_error is None
     finally:
         await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_api_providers_run_concurrently_while_webchat_remains_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    pm = ProviderManager(tmp_path, seed_default_webchat=True)
+    nim = pm.create(
+        ProviderCreateRequest(
+            name="NVIDIA NIM",
+            preset="nvidia",
+            kind="openai_compatible",
+            api_key="nvapi-SecretTestKey1234567890",
+            priority=10,
+        )
+    )
+
+    api_active = 0
+    api_max_active = 0
+    all_three_in_flight = asyncio.Event()
+    failover_mode = False
+
+    async def fake_execute(prov: Any, req: MessagesRequest, **kwargs: Any) -> Any:
+        nonlocal api_active, api_max_active
+        assert prov.id == nim.id
+        if failover_mode:
+            from app.providers.clients import ProviderTransientError
+
+            raise ProviderTransientError("Temporary upstream 503")
+        api_active += 1
+        api_max_active = max(api_max_active, api_active)
+        if api_active == 3:
+            all_three_in_flight.set()
+        try:
+            await asyncio.wait_for(all_three_in_flight.wait(), timeout=2.0)
+            from app.providers.clients import ProviderCallResult
+
+            text = str(req.messages[0].content)
+            return ProviderCallResult(
+                content_blocks=[{"type": "text", "text": f"concurrent:{text}"}],
+                tool_calls=[],
+                stop_reason="end_turn",
+                reply_text=f"concurrent:{text}",
+                input_tokens=10,
+                output_tokens=5,
+            )
+        finally:
+            api_active -= 1
+
+    monkeypatch.setattr("app.jobs.execute_api_provider", fake_execute)
+
+    driver_active = 0
+    driver_max_active = 0
+
+    class LockedDriver:
+        def get_state(self) -> dict[str, Any]:
+            return {"bridge_state": "ready", "browser_alive": True, "target_site": "gemini"}
+
+        async def send_prompt(self, prompt: str, **kwargs: Any) -> str:
+            nonlocal driver_active, driver_max_active
+            driver_active += 1
+            driver_max_active = max(driver_max_active, driver_active)
+            try:
+                await asyncio.sleep(0.05)
+                return "serialized webchat fallback"
+            finally:
+                driver_active -= 1
+
+    class DummyLogStore:
+        async def append(self, rec: Any) -> None:
+            pass
+
+    mgr = JobManager(
+        LockedDriver(),
+        DummyLogStore(),
+        RuntimeConfig(auto_failover=True),
+        provider_manager=pm,
+    )
+    await mgr.start()
+    try:
+        # Three concurrent API requests must execute in parallel (would deadlock if serialized).
+        results = await asyncio.gather(
+            mgr.submit_and_wait(
+                MessagesRequest(messages=[MessageInput(role="user", content="one")]), "ip"
+            ),
+            mgr.submit_and_wait(
+                MessagesRequest(messages=[MessageInput(role="user", content="two")]), "ip"
+            ),
+            mgr.submit_and_wait(
+                MessagesRequest(messages=[MessageInput(role="user", content="three")]), "ip"
+            ),
+        )
+        assert api_max_active == 3
+        assert [r.reply_text for r in results] == [
+            "concurrent:one",
+            "concurrent:two",
+            "concurrent:three",
+        ]
+        assert mgr.status()["current_job"] is None
+
+        # Concurrent failover to webchat must still hold the single browser lock.
+        failover_mode = True
+        fallback_results = await asyncio.gather(
+            mgr.submit_and_wait(
+                MessagesRequest(messages=[MessageInput(role="user", content="w1")]), "ip"
+            ),
+            mgr.submit_and_wait(
+                MessagesRequest(messages=[MessageInput(role="user", content="w2")]), "ip"
+            ),
+        )
+        assert driver_max_active == 1
+        assert [r.reply_text for r in fallback_results] == [
+            "serialized webchat fallback",
+            "serialized webchat fallback",
+        ]
+    finally:
+        await mgr.stop()

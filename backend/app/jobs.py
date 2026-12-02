@@ -75,6 +75,7 @@ class _QueuedJob:
     cancelled: bool = False
     logged: bool = False
     built: BuiltPrompt | None = None
+    task: asyncio.Task[Any] | None = None
 
 
 def _utc_now_iso() -> str:
@@ -113,6 +114,8 @@ class JobManager:
         self._queue_deque: deque[_QueuedJob] = deque()
         self._queue_cond: asyncio.Condition | None = None
         self._jobs: dict[str, _QueuedJob] = {}
+        self._active_jobs: dict[str, tuple[CurrentJobInfo, float]] = {}
+        self._concurrent_tasks: set[asyncio.Task[Any]] = set()
         self._active_job: _QueuedJob | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -123,6 +126,15 @@ class JobManager:
         self._current_job: CurrentJobInfo | None = None
         self._current_started_mono: float | None = None
         self._last_successful_reply_at: str | None = None
+
+    def _refresh_current_job(self) -> None:
+        if not self._active_jobs:
+            self._current_job = None
+            self._current_started_mono = None
+            return
+        info, started_mono = next(iter(self._active_jobs.values()))
+        self._current_job = info
+        self._current_started_mono = started_mono
 
     def _get_cond(self) -> asyncio.Condition:
         if self._queue_cond is None:
@@ -274,11 +286,20 @@ class JobManager:
         if self._active_job is not None:
             self._active_job.cancelled = True
 
+        for job in list(self._jobs.values()):
+            job.cancelled = True
+
         if self._worker_task is not None:
             self._worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+
+        if self._concurrent_tasks:
+            concurrent = list(self._concurrent_tasks)
+            for task in concurrent:
+                task.cancel()
+            await asyncio.gather(*concurrent, return_exceptions=True)
 
         if self._background_tasks:
             pending = list(self._background_tasks)
@@ -367,6 +388,8 @@ class JobManager:
 
         if not job.future.done():
             job.future.set_exception(JobCancelledError(f"Job {job_id} was cancelled."))
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
         return True
 
     def status(self) -> dict[str, Any]:
@@ -402,19 +425,20 @@ class JobManager:
                 f"Bridge is paused ({self._pause_reason or 'manual'})."
             )
 
-        has_api_fallback = False
-        if self._provider_manager is not None:
-            has_api_fallback = any(
-                c.kind != "webchat"
-                for c in self._provider_manager.get_ordered_candidates()
-            )
+        candidates = (
+            self._provider_manager.get_ordered_candidates()
+            if self._provider_manager is not None
+            else []
+        )
+        has_api_fallback = any(c.kind != "webchat" for c in candidates)
+        top_is_api = bool(candidates and candidates[0].kind != "webchat")
         if not has_api_fallback and hasattr(self._driver, "get_state"):
             driver_state = self._driver.get_state().get("bridge_state")
             if driver_state in _AUTO_PAUSE_STATES:
                 self.pause(reason=str(driver_state))
                 raise BridgePausedError(f"Bridge is paused ({driver_state}).")
 
-        if not self._running:
+        if not top_is_api and not self._running:
             await self.start()
 
         loop = asyncio.get_running_loop()
@@ -430,16 +454,33 @@ class JobManager:
             future=future,
         )
 
-        cond = self._get_cond()
-        async with cond:
-            if len(self._queue_deque) >= self._max_queue_size:
+        if top_is_api:
+            self._running = True
+            max_concurrent = max(4, self._max_queue_size)
+            if len(self._concurrent_tasks) >= max_concurrent:
                 raise QueueOverloadedError(
-                    f"Job queue is full (max_queue_size={self._max_queue_size})."
+                    f"Concurrent API limit reached (max={max_concurrent})."
                 )
-            self._queue_deque.append(job)
             self._jobs[job_id] = job
+            task = asyncio.create_task(
+                self._run_concurrent_job(job),
+                name=f"api-job-{job_id}",
+            )
+            job.task = task
+            self._concurrent_tasks.add(task)
+            task.add_done_callback(self._concurrent_tasks.discard)
             queue_len = len(self._queue_deque)
-            cond.notify()
+        else:
+            cond = self._get_cond()
+            async with cond:
+                if len(self._queue_deque) >= self._max_queue_size:
+                    raise QueueOverloadedError(
+                        f"Job queue is full (max_queue_size={self._max_queue_size})."
+                    )
+                self._queue_deque.append(job)
+                self._jobs[job_id] = job
+                queue_len = len(self._queue_deque)
+                cond.notify()
 
         await self._emit_event(
             "job_queued",
@@ -516,12 +557,7 @@ class JobManager:
                         job.future.set_exception(err)
                     continue
 
-                async with self._browser_lock:
-                    self._active_job = job
-                    try:
-                        await self._execute_job(job)
-                    finally:
-                        self._active_job = None
+                await self._execute_job(job)
             except asyncio.CancelledError:
                 if not job.future.done():
                     job.future.set_exception(JobCancelledError("Worker stopped."))
@@ -531,9 +567,104 @@ class JobManager:
                 if not job.future.done():
                     job.future.set_exception(exc)
             finally:
-                self._current_job = None
-                self._current_started_mono = None
                 self._jobs.pop(job.job_id, None)
+
+    async def _run_concurrent_job(self, job: _QueuedJob) -> None:
+        """Execute an API-provider job concurrently without blocking on the browser queue."""
+        try:
+            if job.cancelled:
+                elapsed = int((time.monotonic() - job.queued_mono) * 1000)
+                await self._finalize_log(
+                    job,
+                    status="cancelled",
+                    latency_ms=elapsed,
+                    error="Cancelled before execution",
+                )
+                await self._emit_event("job_cancelled", {"job_id": job.job_id})
+                if not job.future.done():
+                    job.future.set_exception(JobCancelledError(f"Job {job.job_id} was cancelled."))
+                return
+
+            if self._paused:
+                err = BridgePausedError(
+                    f"Bridge is paused ({self._pause_reason or 'manual'})."
+                )
+                elapsed = int((time.monotonic() - job.queued_mono) * 1000)
+                await self._finalize_log(
+                    job, status="failed", latency_ms=elapsed, error=str(err)
+                )
+                await self._emit_event(
+                    "job_failed", {"job_id": job.job_id, "error": redact_secrets(str(err))}
+                )
+                if not job.future.done():
+                    job.future.set_exception(err)
+                return
+
+            await self._execute_job(job)
+        except asyncio.CancelledError:
+            if not job.future.done():
+                job.future.set_exception(JobCancelledError(f"Job {job.job_id} was cancelled."))
+        except Exception as exc:
+            logger.exception("Unexpected error in concurrent job %s", job.job_id)
+            if not job.future.done():
+                job.future.set_exception(exc)
+        finally:
+            self._jobs.pop(job.job_id, None)
+
+    async def _run_locked_webchat_attempt(
+        self,
+        job: _QueuedJob,
+        built: BuiltPrompt,
+        cfg: RuntimeConfig,
+        cancel_check: Callable[[], Awaitable[bool]],
+        *,
+        provider_target_site: str | None = None,
+        allow_site_switch: bool = False,
+        require_ready_before_run: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, int, int]:
+        """Acquire the single browser lock around any WebChat driver interaction."""
+        async with self._browser_lock:
+            if await cancel_check():
+                raise asyncio.CancelledError("Job cancelled before browser execution.")
+            self._active_job = job
+            try:
+                desired_site = provider_target_site or cfg.target_site
+                if (
+                    allow_site_switch
+                    and desired_site
+                    and hasattr(self._driver, "switch_target_site")
+                ):
+                    current_site = (
+                        self._driver.get_state().get("target_site")
+                        if hasattr(self._driver, "get_state")
+                        else None
+                    )
+                    should_switch = (
+                        bool(provider_target_site) and provider_target_site != current_site
+                    ) or (
+                        not provider_target_site
+                        and bool(current_site)
+                        and cfg.target_site != current_site
+                    )
+                    if should_switch:
+                        try:
+                            sw = self._driver.switch_target_site(desired_site)
+                            if inspect.isawaitable(sw):
+                                await sw
+                        except ValueError as exc:
+                            raise BrowserUnavailableError(
+                                str(exc), bridge_state="error"
+                            ) from exc
+                if require_ready_before_run and hasattr(self._driver, "get_state"):
+                    dstate = str(self._driver.get_state().get("bridge_state", "ready"))
+                    if dstate != "ready":
+                        raise BrowserUnavailableError(
+                            f"WebChat driver is {dstate}",
+                            bridge_state=dstate,
+                        )
+                return await self._run_webchat_attempt(job, built, cfg, cancel_check)
+            finally:
+                self._active_job = None
 
     async def _run_webchat_attempt(
         self,
@@ -607,15 +738,23 @@ class JobManager:
 
     async def _execute_job(self, job: _QueuedJob) -> None:
         started_mono = time.monotonic()
-        self._current_started_mono = started_mono
-        self._current_job = CurrentJobInfo(
+        info = CurrentJobInfo(
             id=job.job_id,
             status="running",
             queued_at=job.queued_at,
             started_at=_utc_now_iso(),
             elapsed_ms=0,
         )
+        self._active_jobs[job.job_id] = (info, started_mono)
+        self._refresh_current_job()
+        try:
+            await self._execute_job_inner(job, started_mono)
+        finally:
+            self._active_jobs.pop(job.job_id, None)
+            self._refresh_current_job()
+            self._jobs.pop(job.job_id, None)
 
+    async def _execute_job_inner(self, job: _QueuedJob, started_mono: float) -> None:
         await self._emit_event(
             "job_started",
             {"job_id": job.job_id, "model": job.request.model},
@@ -669,7 +808,7 @@ class JobManager:
                     raw_reply,
                     in_tokens,
                     out_tokens,
-                ) = await self._run_webchat_attempt(job, built, cfg, _cancel_check)
+                ) = await self._run_locked_webchat_attempt(job, built, cfg, _cancel_check)
             else:
                 candidates = self._provider_manager.get_ordered_candidates()
                 if not candidates:
@@ -694,38 +833,6 @@ class JobManager:
                     has_next = auto_failover and (idx + 1 < len(candidates))
                     try:
                         if prov.kind == "webchat":
-                            desired_site = prov.target_site or cfg.target_site
-                            if desired_site and hasattr(self._driver, "switch_target_site"):
-                                current_site = (
-                                    self._driver.get_state().get("target_site")
-                                    if hasattr(self._driver, "get_state")
-                                    else None
-                                )
-                                should_switch = (
-                                    bool(prov.target_site) and prov.target_site != current_site
-                                ) or (
-                                    not prov.target_site
-                                    and bool(current_site)
-                                    and cfg.target_site != current_site
-                                )
-                                if should_switch:
-                                    try:
-                                        sw = self._driver.switch_target_site(desired_site)
-                                        if inspect.isawaitable(sw):
-                                            await sw
-                                    except ValueError as exc:
-                                        raise BrowserUnavailableError(
-                                            str(exc), bridge_state="error"
-                                        ) from exc
-                            if hasattr(self._driver, "get_state"):
-                                dstate = str(
-                                    self._driver.get_state().get("bridge_state", "ready")
-                                )
-                                if has_next and dstate != "ready":
-                                    raise BrowserUnavailableError(
-                                        f"WebChat driver is {dstate}",
-                                        bridge_state=dstate,
-                                    )
                             (
                                 content_blocks,
                                 tool_calls,
@@ -733,7 +840,15 @@ class JobManager:
                                 raw_reply,
                                 in_tokens,
                                 out_tokens,
-                            ) = await self._run_webchat_attempt(job, built, cfg, _cancel_check)
+                            ) = await self._run_locked_webchat_attempt(
+                                job,
+                                built,
+                                cfg,
+                                _cancel_check,
+                                provider_target_site=prov.target_site,
+                                allow_site_switch=True,
+                                require_ready_before_run=has_next,
+                            )
                         else:
                             api_res = await execute_api_provider(
                                 prov,
