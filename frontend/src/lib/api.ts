@@ -2,7 +2,12 @@ import type {
   AdminStatus,
   ConnectionInfo,
   LogRecord,
+  ObsidianOverview,
   PaginatedRequests,
+  ProviderConfigView,
+  ProviderKind,
+  ProviderPreset,
+  ProvidersResponse,
   RuntimeConfig,
   SitesResponse,
   StatsResponse,
@@ -240,4 +245,130 @@ export async function fetchScreenshotBlob(): Promise<Blob> {
   }
 
   return await res.blob();
+}
+
+export async function fetchProviders(): Promise<ProvidersResponse> {
+  return bridgeFetch<ProvidersResponse>("providers");
+}
+
+export async function createProvider(body: {
+  name: string;
+  preset: ProviderPreset;
+  kind: ProviderKind;
+  base_url: string;
+  model: string;
+  api_key: string;
+  enabled: boolean;
+  token_limit: number;
+  target_site?: string | null;
+}): Promise<ProviderConfigView> {
+  return bridgeFetch<ProviderConfigView>("providers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function updateProvider(
+  id: string,
+  patch: Partial<{
+    name: string;
+    base_url: string;
+    model: string;
+    api_key: string;
+    enabled: boolean;
+    priority: number;
+    token_limit: number;
+    target_site: string | null;
+  }>
+): Promise<ProviderConfigView> {
+  return bridgeFetch<ProviderConfigView>(
+    `providers/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteProvider(id: string): Promise<{ deleted: boolean }> {
+  return bridgeFetch<{ deleted: boolean }>(
+    `providers/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function reorderProviders(
+  ordered_ids: string[]
+): Promise<{ providers: ProviderConfigView[] }> {
+  return bridgeFetch<{ providers: ProviderConfigView[] }>(
+    "providers/reorder",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ordered_ids }),
+    }
+  );
+}
+
+export async function resetProvider(id: string): Promise<ProviderConfigView> {
+  return bridgeFetch<ProviderConfigView>(
+    `providers/${encodeURIComponent(id)}/reset`,
+    { method: "POST" }
+  );
+}
+
+export async function testProvider(id: string): Promise<{
+  ok: boolean;
+  provider_id: string;
+  model?: string;
+  reply?: string;
+  bridge_state?: string;
+  error?: string;
+}> {
+  return bridgeFetch(`providers/${encodeURIComponent(id)}/test`, {
+    method: "POST",
+  });
+}
+
+export async function fetchObsidianOverview(
+  q?: string
+): Promise<ObsidianOverview> {
+  const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+  return bridgeFetch<ObsidianOverview>(`obsidian${qs}`);
+}
+
+export async function updateObsidianConfig(patch: {
+  obsidian_enabled?: boolean;
+  obsidian_vault_path?: string;
+  obsidian_max_context_chars?: number;
+}): Promise<ObsidianOverview> {
+  return bridgeFetch<ObsidianOverview>("obsidian/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function readObsidianNote(
+  path: string
+): Promise<{ path: string; content: string }> {
+  return bridgeFetch<{ path: string; content: string }>(
+    `obsidian/note?path=${encodeURIComponent(path)}`
+  );
+}
+
+export async function writeObsidianNote(
+  path: string,
+  content: string
+): Promise<{ path: string; size_bytes: number; updated_at: string }> {
+  return bridgeFetch<{ path: string; size_bytes: number; updated_at: string }>(
+    "obsidian/note",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, content }),
+    }
+  );
 }

@@ -74,6 +74,9 @@ export interface LogRecord {
   latency_ms: number;
   status: "done" | "failed" | "cancelled";
   error?: string | null;
+  provider_id?: string | null;
+  provider_name?: string | null;
+  failover_from?: string | null;
 }
 
 export interface PaginatedRequests {
@@ -116,7 +119,87 @@ export interface RuntimeConfig {
   conversation_mode: ConversationMode;
   log_full_prompts: boolean;
   max_tool_result_chars: number;
+  max_prompt_chars?: number;
   target_site?: string;
+  auto_failover?: boolean;
+  obsidian_enabled?: boolean;
+  obsidian_vault_path?: string;
+  obsidian_max_context_chars?: number;
+}
+
+export type ProviderKind =
+  | "openai_compatible"
+  | "gemini"
+  | "anthropic"
+  | "webchat";
+
+export type ProviderPreset =
+  | "grok"
+  | "gemini"
+  | "groq"
+  | "openrouter"
+  | "openai"
+  | "anthropic"
+  | "custom"
+  | "webchat";
+
+export type ProviderStatus =
+  | "ready"
+  | "cooldown"
+  | "exhausted"
+  | "disabled"
+  | "error";
+
+export interface ProviderPresetMeta {
+  label: string;
+  kind: ProviderKind;
+  base_url: string;
+  default_model: string;
+  suggested_models: string[];
+  requires_key: boolean;
+}
+
+export interface ProviderConfigView {
+  id: string;
+  name: string;
+  preset: ProviderPreset;
+  kind: ProviderKind;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  enabled: boolean;
+  priority: number;
+  status: ProviderStatus;
+  token_limit: number;
+  used_input_tokens: number;
+  used_output_tokens: number;
+  total_tokens_used: number;
+  requests_count: number;
+  cooldown_until?: string | null;
+  last_error?: string | null;
+  last_used_at?: string | null;
+  target_site?: string | null;
+}
+
+export interface ProvidersResponse {
+  providers: ProviderConfigView[];
+  presets: Record<string, ProviderPresetMeta>;
+  auto_failover: boolean;
+}
+
+export interface ObsidianNoteEntry {
+  path: string;
+  size_bytes: number;
+  updated_at: string;
+  preview: string;
+}
+
+export interface ObsidianOverview {
+  obsidian_enabled: boolean;
+  obsidian_vault_path: string;
+  obsidian_max_context_chars: number;
+  notes: ObsidianNoteEntry[];
 }
 
 export interface SitesResponse {

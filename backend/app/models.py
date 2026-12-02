@@ -11,6 +11,18 @@ JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
 ConversationMode = Literal["new_chat", "reuse"]
 StorageBackendType = Literal["drive", "local", "s3"]
 StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence"]
+ProviderKind = Literal["openai_compatible", "gemini", "anthropic", "webchat"]
+ProviderPreset = Literal[
+    "grok",
+    "gemini",
+    "groq",
+    "openrouter",
+    "openai",
+    "anthropic",
+    "custom",
+    "webchat",
+]
+ProviderStatus = Literal["ready", "cooldown", "exhausted", "disabled", "error"]
 
 
 class ToolDef(BaseModel):
@@ -79,6 +91,9 @@ class LogRecord(BaseModel):
     latency_ms: int = 0
     status: Literal["done", "failed", "cancelled"] = "done"
     error: str | None = None
+    provider_id: str | None = None
+    provider_name: str | None = None
+    failover_from: str | None = None
 
 
 class RuntimeConfig(BaseModel):
@@ -89,6 +104,10 @@ class RuntimeConfig(BaseModel):
     max_tool_result_chars: int = Field(default=12000, ge=500, le=200000)
     max_prompt_chars: int = Field(default=48000, ge=4000, le=500000)
     target_site: str = "chatgpt"
+    auto_failover: bool = True
+    obsidian_enabled: bool = True
+    obsidian_vault_path: str = ""
+    obsidian_max_context_chars: int = Field(default=4000, ge=500, le=32000)
 
 
 class RuntimeConfigPatch(BaseModel):
@@ -99,6 +118,10 @@ class RuntimeConfigPatch(BaseModel):
     max_tool_result_chars: int | None = Field(default=None, ge=500, le=200000)
     max_prompt_chars: int | None = Field(default=None, ge=4000, le=500000)
     target_site: str | None = None
+    auto_failover: bool | None = None
+    obsidian_enabled: bool | None = None
+    obsidian_vault_path: str | None = None
+    obsidian_max_context_chars: int | None = Field(default=None, ge=500, le=32000)
 
 
 class CurrentJobInfo(BaseModel):
@@ -140,3 +163,67 @@ class BridgeEvent(BaseModel):
     ts: str
     type: str
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProviderCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    preset: ProviderPreset = "grok"
+    kind: ProviderKind = "openai_compatible"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+    enabled: bool = True
+    priority: int = Field(default=10, ge=0, le=10000)
+    token_limit: int = Field(default=0, ge=0)
+    target_site: str | None = None
+
+
+class ProviderUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    preset: ProviderPreset | None = None
+    kind: ProviderKind | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    enabled: bool | None = None
+    priority: int | None = Field(default=None, ge=0, le=10000)
+    token_limit: int | None = Field(default=None, ge=0)
+    target_site: str | None = None
+
+
+class ProviderPublicView(BaseModel):
+    id: str
+    name: str
+    preset: ProviderPreset
+    kind: ProviderKind
+    base_url: str
+    model: str
+    has_api_key: bool
+    api_key_masked: str
+    enabled: bool
+    priority: int
+    status: ProviderStatus
+    token_limit: int = 0
+    used_input_tokens: int = 0
+    used_output_tokens: int = 0
+    total_tokens_used: int = 0
+    requests_count: int = 0
+    cooldown_until: str | None = None
+    last_error: str | None = None
+    last_used_at: str | None = None
+    target_site: str | None = None
+
+
+class ProviderReorderRequest(BaseModel):
+    ordered_ids: list[str] = Field(..., min_length=1)
+
+
+class ObsidianConfigPatch(BaseModel):
+    obsidian_enabled: bool | None = None
+    obsidian_vault_path: str | None = None
+    obsidian_max_context_chars: int | None = Field(default=None, ge=500, le=32000)
+
+
+class ObsidianNoteUpdateRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=300)
+    content: str

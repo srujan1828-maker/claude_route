@@ -329,6 +329,18 @@ def _build_lifespan(settings: Settings):
             owns_driver = True
 
         owns_job_manager = False
+        if getattr(app.state, "provider_manager", None) is None:
+            from app.providers.store import ProviderManager
+
+            app.state.provider_manager = ProviderManager(data_dir=settings.DATA_DIR)
+
+        if getattr(app.state, "obsidian_brain", None) is None:
+            from app.obsidian import ObsidianBrain
+
+            vault_cfg = runtime_config.get().obsidian_vault_path.strip()
+            vault_dir = vault_cfg or str(settings.DATA_DIR / "obsidian_brain")
+            app.state.obsidian_brain = ObsidianBrain(vault_dir)
+
         if getattr(app.state, "job_manager", None) is None:
             from app.jobs import JobManager
 
@@ -338,6 +350,8 @@ def _build_lifespan(settings: Settings):
                 runtime_config=runtime_config,
                 event_bus=event_bus,
                 max_queue_size=settings.QUEUE_MAX_SIZE,
+                provider_manager=app.state.provider_manager,
+                obsidian_brain=app.state.obsidian_brain,
             )
             owns_job_manager = True
 
@@ -470,13 +484,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bridge_state = driver_state.get("bridge_state", "error")
         browser_alive = bool(driver_state.get("browser_alive", False))
         paused = bool(jm_status.get("paused", False))
-        if bridge_state == "ready" and browser_alive and not paused:
+        provider_manager = getattr(request.app.state, "provider_manager", None)
+        has_api_ready = False
+        if provider_manager is not None:
+            has_api_ready = any(
+                c.kind != "webchat" for c in provider_manager.get_ordered_candidates()
+            )
+        if not paused and ((bridge_state == "ready" and browser_alive) or has_api_ready):
+            effective_state = (
+                "ready" if (has_api_ready and bridge_state != "ready") else bridge_state
+            )
             return JSONResponse(
                 status_code=200,
                 content={
                     "status": "ready",
-                    "bridge_state": bridge_state,
-                    "browser_alive": True,
+                    "bridge_state": effective_state,
+                    "browser_alive": browser_alive,
                     "paused": False,
                 },
             )

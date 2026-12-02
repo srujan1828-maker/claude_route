@@ -14,7 +14,21 @@ from fastapi.responses import JSONResponse
 from app.auth import AnthropicHTTPException, KeyManager, require_admin_key
 from app.bridge.webchat import BrowserUnavailableError, load_site_configs
 from app.config import RuntimeConfigManager, Settings
-from app.models import AdminStatusResponse, LogRecord, RuntimeConfig, RuntimeConfigPatch
+from app.models import (
+    AdminStatusResponse,
+    LogRecord,
+    ObsidianConfigPatch,
+    ObsidianNoteUpdateRequest,
+    ProviderCreateRequest,
+    ProviderPublicView,
+    ProviderReorderRequest,
+    ProviderUpdateRequest,
+    RuntimeConfig,
+    RuntimeConfigPatch,
+)
+from app.providers.clients import test_provider_connection
+from app.providers.store import PROVIDER_PRESETS, ProviderManager
+from app.storage.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -308,3 +322,189 @@ async def rotate_agent_key(request: Request) -> dict[str, str]:
         {"rotated_at": datetime.now(UTC).isoformat()},
     )
     return {"agent_api_key": new_key}
+
+
+# ---------------------------------------------------------------------------
+# Multi-Provider Failover Chain Management
+# ---------------------------------------------------------------------------
+
+
+@router.get("/providers")
+async def list_providers(request: Request) -> dict[str, Any]:
+    """Return configured AI providers (with masked keys), preset catalog, and failover flag."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    runtime_config: RuntimeConfigManager = _get_state(request, "runtime_config")
+    cfg = runtime_config.get()
+    return {
+        "providers": [p.model_dump() for p in pm.list_public()],
+        "presets": PROVIDER_PRESETS,
+        "auto_failover": cfg.auto_failover,
+    }
+
+
+@router.post("/providers", response_model=ProviderPublicView)
+async def create_provider(request: Request, body: ProviderCreateRequest) -> ProviderPublicView:
+    """Create a new AI API or WebChat provider entry in the failover chain."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    event_bus = _get_state(request, "event_bus")
+    created = pm.create(body)
+    await event_bus.emit("providers_updated", {"action": "create", "provider_id": created.id})
+    return created
+
+
+@router.put("/providers/reorder")
+async def reorder_providers(request: Request, body: ProviderReorderRequest) -> dict[str, Any]:
+    """Reorder failover priority across configured providers."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    event_bus = _get_state(request, "event_bus")
+    updated = pm.reorder(body.ordered_ids)
+    await event_bus.emit("providers_updated", {"action": "reorder"})
+    return {"providers": [p.model_dump() for p in updated]}
+
+
+@router.put("/providers/{provider_id}", response_model=ProviderPublicView)
+async def update_provider(
+    request: Request,
+    provider_id: str,
+    body: ProviderUpdateRequest,
+) -> ProviderPublicView:
+    """Update provider configuration, token budget, enabled state, or API key."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    event_bus = _get_state(request, "event_bus")
+    updated = pm.update(provider_id, body)
+    if updated is None:
+        raise AnthropicHTTPException(404, "not_found_error", f"Provider '{provider_id}' not found")
+    await event_bus.emit("providers_updated", {"action": "update", "provider_id": provider_id})
+    return updated
+
+
+@router.delete("/providers/{provider_id}")
+async def delete_provider(request: Request, provider_id: str) -> dict[str, Any]:
+    """Delete a configured provider from the failover chain."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    event_bus = _get_state(request, "event_bus")
+    deleted = pm.delete(provider_id)
+    if not deleted:
+        raise AnthropicHTTPException(404, "not_found_error", f"Provider '{provider_id}' not found")
+    await event_bus.emit("providers_updated", {"action": "delete", "provider_id": provider_id})
+    return {"deleted": True, "provider_id": provider_id}
+
+
+@router.post("/providers/{provider_id}/reset", response_model=ProviderPublicView)
+async def reset_provider(request: Request, provider_id: str) -> ProviderPublicView:
+    """Reset token usage counters and clear exhausted/cooldown status on a provider."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    event_bus = _get_state(request, "event_bus")
+    reset_view = pm.reset(provider_id)
+    if reset_view is None:
+        raise AnthropicHTTPException(404, "not_found_error", f"Provider '{provider_id}' not found")
+    await event_bus.emit("providers_updated", {"action": "reset", "provider_id": provider_id})
+    return reset_view
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider(request: Request, provider_id: str) -> dict[str, Any]:
+    """Run a lightweight connectivity check against a configured provider."""
+    pm: ProviderManager = _get_state(request, "provider_manager")
+    prov = pm.get(provider_id)
+    if prov is None:
+        raise AnthropicHTTPException(404, "not_found_error", f"Provider '{provider_id}' not found")
+    if prov.kind == "webchat":
+        driver = _get_state(request, "driver")
+        state = str(await _maybe_await(driver.check_health()))
+        return {"ok": state == "ready", "provider_id": prov.id, "bridge_state": state}
+    try:
+        return await test_provider_connection(prov)
+    except Exception as exc:
+        return {"ok": False, "provider_id": prov.id, "error": redact_secrets(str(exc))}
+
+
+# ---------------------------------------------------------------------------
+# Shared Obsidian Brain Vault API
+# ---------------------------------------------------------------------------
+
+
+@router.get("/obsidian")
+async def get_obsidian_overview(
+    request: Request,
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return Obsidian brain configuration and vault markdown notes list."""
+    brain = _get_state(request, "obsidian_brain")
+    runtime_config: RuntimeConfigManager = _get_state(request, "runtime_config")
+    cfg = runtime_config.get()
+    return {
+        "obsidian_enabled": cfg.obsidian_enabled,
+        "obsidian_vault_path": str(brain.vault_path),
+        "obsidian_max_context_chars": cfg.obsidian_max_context_chars,
+        "notes": brain.list_notes(query=q),
+    }
+
+
+@router.put("/obsidian/config")
+async def update_obsidian_config(
+    request: Request,
+    body: ObsidianConfigPatch,
+) -> dict[str, Any]:
+    """Update Obsidian brain settings or point to a custom local Obsidian vault path."""
+    brain = _get_state(request, "obsidian_brain")
+    settings: Settings = _get_state(request, "settings")
+    runtime_config: RuntimeConfigManager = _get_state(request, "runtime_config")
+    event_bus = _get_state(request, "event_bus")
+
+    patch_kwargs: dict[str, Any] = {}
+    if body.obsidian_enabled is not None:
+        patch_kwargs["obsidian_enabled"] = body.obsidian_enabled
+    if body.obsidian_max_context_chars is not None:
+        patch_kwargs["obsidian_max_context_chars"] = body.obsidian_max_context_chars
+    if body.obsidian_vault_path is not None:
+        cleaned_path = body.obsidian_vault_path.strip()
+        target_dir = cleaned_path or str(settings.DATA_DIR / "obsidian_brain")
+        try:
+            brain.set_vault_path(target_dir)
+        except OSError as exc:
+            raise AnthropicHTTPException(
+                400, "invalid_request_error", f"Invalid vault path: {exc}"
+            ) from exc
+        patch_kwargs["obsidian_vault_path"] = cleaned_path
+
+    updated = runtime_config.update(RuntimeConfigPatch(**patch_kwargs))
+    await event_bus.emit("obsidian_updated", {"vault_path": str(brain.vault_path)})
+    return {
+        "obsidian_enabled": updated.obsidian_enabled,
+        "obsidian_vault_path": str(brain.vault_path),
+        "obsidian_max_context_chars": updated.obsidian_max_context_chars,
+        "notes": brain.list_notes(),
+    }
+
+
+@router.get("/obsidian/note")
+async def read_obsidian_note(
+    request: Request,
+    path: str = Query(..., min_length=1, max_length=300),
+) -> dict[str, Any]:
+    """Read a single markdown note inside the Obsidian brain vault."""
+    brain = _get_state(request, "obsidian_brain")
+    try:
+        content = brain.read_note(path)
+    except ValueError as exc:
+        raise AnthropicHTTPException(400, "invalid_request_error", str(exc)) from exc
+    if content is None:
+        raise AnthropicHTTPException(404, "not_found_error", f"Note '{path}' not found")
+    return {"path": path, "content": content}
+
+
+@router.put("/obsidian/note")
+async def write_obsidian_note(
+    request: Request,
+    body: ObsidianNoteUpdateRequest,
+) -> dict[str, Any]:
+    """Create or update a markdown note inside the Obsidian brain vault."""
+    brain = _get_state(request, "obsidian_brain")
+    event_bus = _get_state(request, "event_bus")
+    try:
+        meta = brain.write_note(body.path, body.content)
+    except ValueError as exc:
+        raise AnthropicHTTPException(400, "invalid_request_error", str(exc)) from exc
+    await event_bus.emit("obsidian_updated", {"path": meta["path"]})
+    return meta

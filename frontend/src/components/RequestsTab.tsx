@@ -243,6 +243,7 @@ export function RequestsTab({ onError }: RequestsTabProps) {
                   <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
                     <th className="px-4 py-3">Timestamp</th>
                     <th className="px-4 py-3">ID</th>
+                    <th className="px-4 py-3">Provider</th>
                     <th className="px-4 py-3">Last User Prompt</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3 text-right">Latency</th>
@@ -271,6 +272,12 @@ export function RequestsTab({ onError }: RequestsTabProps) {
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-slate-700 dark:text-slate-300">
                         {row.id.slice(0, 12)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-slate-600 dark:text-slate-300">
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] dark:bg-slate-800">
+                          {row.provider_name || "WebChat"}
+                          {row.failover_from ? ` (from ${row.failover_from})` : ""}
+                        </span>
                       </td>
                       <td className="max-w-xs truncate px-4 py-3 text-slate-800 dark:text-slate-200">
                         {row.request?.last_user_text || "(empty)"}

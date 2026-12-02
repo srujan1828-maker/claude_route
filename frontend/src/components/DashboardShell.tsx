@@ -5,7 +5,9 @@ import { useRouter } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  BookOpen,
   Cable,
+  Cpu,
   ListFilter,
   LogOut,
   Radio,
@@ -20,7 +22,9 @@ import type { AdminStatus, StatsResponse } from "@/lib/types";
 import { ConnectTab } from "./ConnectTab";
 import { ControlsTab } from "./ControlsTab";
 import { LiveFeedTab } from "./LiveFeedTab";
+import { ObsidianTab } from "./ObsidianTab";
 import { OverviewTab } from "./OverviewTab";
+import { ProvidersTab } from "./ProvidersTab";
 import { RequestsTab } from "./RequestsTab";
 import { SettingsTab } from "./SettingsTab";
 import { StatsTab } from "./StatsTab";
@@ -29,6 +33,8 @@ import { ThemeToggle } from "./ThemeToggle";
 
 export type DashboardTab =
   | "overview"
+  | "providers"
+  | "obsidian"
   | "live"
   | "requests"
   | "stats"
@@ -42,6 +48,8 @@ const TABS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: "overview", label: "Overview", icon: Activity },
+  { id: "providers", label: "AI Providers", icon: Cpu },
+  { id: "obsidian", label: "Obsidian Brain", icon: BookOpen },
   { id: "live", label: "Live feed", icon: Radio },
   { id: "requests", label: "Requests", icon: ListFilter },
   { id: "stats", label: "Stats", icon: BarChart3 },
@@ -258,6 +266,14 @@ export function DashboardShell() {
             }}
             onError={handleApiError}
           />
+        )}
+
+        {activeTab === "providers" && (
+          <ProvidersTab onError={handleApiError} />
+        )}
+
+        {activeTab === "obsidian" && (
+          <ObsidianTab onError={handleApiError} />
         )}
 
         {activeTab === "live" && (

@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     REPLY_STABLE_SECONDS: float = 1.5
     MAX_TOOL_RESULT_CHARS: int = 12000
     MAX_PROMPT_CHARS: int = 48000
+    AUTO_FAILOVER: bool = True
+    OBSIDIAN_ENABLED: bool = True
+    OBSIDIAN_VAULT_PATH: str = ""
+    OBSIDIAN_MAX_CONTEXT_CHARS: int = 4000
     QUEUE_MAX_SIZE: int = 20
     LOG_FULL_PROMPTS: bool = False
 
@@ -113,6 +117,10 @@ class RuntimeConfigManager:
                 max_tool_result_chars=settings.MAX_TOOL_RESULT_CHARS,
                 max_prompt_chars=settings.MAX_PROMPT_CHARS,
                 target_site=settings.TARGET_SITE,
+                auto_failover=settings.AUTO_FAILOVER,
+                obsidian_enabled=settings.OBSIDIAN_ENABLED,
+                obsidian_vault_path=settings.OBSIDIAN_VAULT_PATH,
+                obsidian_max_context_chars=settings.OBSIDIAN_MAX_CONTEXT_CHARS,
             )
         else:
             self._config = RuntimeConfig()

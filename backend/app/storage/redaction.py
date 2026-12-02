@@ -10,7 +10,10 @@ REDACTED = "[REDACTED]"
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-ant-[A-Za-z0-9_-]{12,}"),
     re.compile(r"sk-bridge-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"sk-or-v1-[A-Za-z0-9_-]{12,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"xai-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"gsk_[A-Za-z0-9_-]{12,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),

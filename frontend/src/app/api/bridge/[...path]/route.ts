@@ -21,6 +21,8 @@ const ALLOWED_FIRST_SEGMENTS = new Set([
   "sites",
   "connection",
   "keys",
+  "providers",
+  "obsidian",
 ]);
 
 function hasUnsafeChars(seg: string): boolean {

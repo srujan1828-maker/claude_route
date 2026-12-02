@@ -18,6 +18,12 @@ from app.bridge.prompt_builder import BuiltPrompt, build_prompt
 from app.bridge.tool_protocol import build_correction_prompt, parse_reply
 from app.bridge.webchat import BrowserUnavailableError
 from app.models import CurrentJobInfo, LogRecord, MessagesRequest, RequestSummary, RuntimeConfig
+from app.providers.clients import (
+    ProviderAuthError,
+    ProviderQuotaError,
+    ProviderTransientError,
+    execute_api_provider,
+)
 
 try:
     from app.storage.redaction import redact_secrets
@@ -91,12 +97,16 @@ class JobManager:
         runtime_config: Any = None,
         event_bus: Any = None,
         max_queue_size: int = 20,
+        provider_manager: Any = None,
+        obsidian_brain: Any = None,
     ) -> None:
         self._driver = driver
         self._log_store = log_store
         self._runtime_config = runtime_config
         self._event_bus = event_bus
         self._max_queue_size = max(1, int(max_queue_size))
+        self._provider_manager = provider_manager
+        self._obsidian_brain = obsidian_brain
 
         self._browser_lock = asyncio.Lock()
         self._queue_deque: deque[_QueuedJob] = deque()
@@ -181,6 +191,9 @@ class JobManager:
         tokens_est: dict[str, int] | None = None,
         latency_ms: int = 0,
         error: str | None = None,
+        provider_id: str | None = None,
+        provider_name: str | None = None,
+        failover_from: str | None = None,
     ) -> None:
         if job.logged:
             return
@@ -216,6 +229,9 @@ class JobManager:
             latency_ms=latency_ms,
             status=status,  # type: ignore[arg-type]
             error=error,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            failover_from=failover_from,
         )
         await self._append_log(record)
 
@@ -385,7 +401,13 @@ class JobManager:
                 f"Bridge is paused ({self._pause_reason or 'manual'})."
             )
 
-        if hasattr(self._driver, "get_state"):
+        has_api_fallback = False
+        if self._provider_manager is not None:
+            has_api_fallback = any(
+                c.kind != "webchat"
+                for c in self._provider_manager.get_ordered_candidates()
+            )
+        if not has_api_fallback and hasattr(self._driver, "get_state"):
             driver_state = self._driver.get_state().get("bridge_state")
             if driver_state in _AUTO_PAUSE_STATES:
                 self.pause(reason=str(driver_state))
@@ -512,6 +534,76 @@ class JobManager:
                 self._current_started_mono = None
                 self._jobs.pop(job.job_id, None)
 
+    async def _run_webchat_attempt(
+        self,
+        job: _QueuedJob,
+        built: BuiltPrompt,
+        cfg: RuntimeConfig,
+        cancel_check: Callable[[], Awaitable[bool]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, int, int]:
+        new_chat = cfg.conversation_mode == "new_chat"
+        total_input_chars = len(built.prompt_text)
+
+        raw_reply = await self._driver.send_prompt(
+            built.prompt_text,
+            new_chat=new_chat,
+            timeout_s=cfg.reply_timeout_seconds,
+            stable_s=cfg.reply_stable_seconds,
+            cancel_check=cancel_check,
+        )
+
+        if not raw_reply.strip():
+            if await cancel_check():
+                raise asyncio.CancelledError("Job cancelled before empty-reply retry.")
+            logger.warning("Job %s received empty reply; retrying once", job.job_id)
+            await asyncio.sleep(0.25)
+            total_input_chars += len(built.prompt_text)
+            raw_reply = await self._driver.send_prompt(
+                built.prompt_text,
+                new_chat=new_chat,
+                timeout_s=cfg.reply_timeout_seconds,
+                stable_s=cfg.reply_stable_seconds,
+                cancel_check=cancel_check,
+            )
+            if not raw_reply.strip():
+                raise BrowserUnavailableError(
+                    "Webchat returned an empty reply after retry.",
+                    bridge_state="ready",
+                )
+
+        parsed = parse_reply(raw_reply, job.request.tools)
+        if parsed.validation_errors:
+            correction_prompt = build_correction_prompt(
+                parsed.validation_errors, job.request.tools
+            )
+            total_input_chars += len(correction_prompt)
+            retry_reply = await self._driver.send_prompt(
+                correction_prompt,
+                new_chat=False,
+                timeout_s=cfg.reply_timeout_seconds,
+                stable_s=cfg.reply_stable_seconds,
+                cancel_check=cancel_check,
+            )
+            retry_parsed = parse_reply(retry_reply, job.request.tools)
+            raw_reply = retry_reply
+            if not retry_parsed.validation_errors:
+                parsed = retry_parsed
+            else:
+                parsed.content_blocks = [{"type": "text", "text": retry_reply}]
+                parsed.tool_calls = []
+                parsed.stop_reason = "end_turn"
+
+        in_tokens = max(1, total_input_chars // 4)
+        out_tokens = max(1, len(raw_reply) // 4)
+        return (
+            parsed.content_blocks,
+            parsed.tool_calls,
+            parsed.stop_reason,
+            raw_reply,
+            in_tokens,
+            out_tokens,
+        )
+
     async def _execute_job(self, job: _QueuedJob) -> None:
         started_mono = time.monotonic()
         self._current_started_mono = started_mono
@@ -529,102 +621,243 @@ class JobManager:
         )
 
         cfg = self._get_runtime_config()
-        built = build_prompt(
+        base_built = build_prompt(
             job.request,
             max_tool_result_chars=cfg.max_tool_result_chars,
             max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
         )
+        obsidian_context = ""
+        if self._obsidian_brain is not None and getattr(cfg, "obsidian_enabled", True):
+            obsidian_context = self._obsidian_brain.build_context_snippet(
+                base_built.last_user_text,
+                max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
+            )
+        built = (
+            build_prompt(
+                job.request,
+                max_tool_result_chars=cfg.max_tool_result_chars,
+                max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
+                extra_context=obsidian_context,
+            )
+            if obsidian_context
+            else base_built
+        )
         job.built = built
-        new_chat = cfg.conversation_mode == "new_chat"
-        total_input_chars = len(built.prompt_text)
 
         async def _cancel_check() -> bool:
             return job.cancelled
+
+        used_provider_id: str | None = None
+        used_provider_name: str | None = None
+        used_provider_model: str = job.request.model
+        failover_from: str | None = None
 
         try:
             if await _cancel_check():
                 raise asyncio.CancelledError("Job cancelled before prompt submission.")
 
-            raw_reply = await self._driver.send_prompt(
-                built.prompt_text,
-                new_chat=new_chat,
-                timeout_s=cfg.reply_timeout_seconds,
-                stable_s=cfg.reply_stable_seconds,
-                cancel_check=_cancel_check,
-            )
-
-            if not raw_reply.strip():
-                if await _cancel_check():
-                    raise asyncio.CancelledError("Job cancelled before empty-reply retry.")
-                logger.warning("Job %s received empty reply; retrying once", job.job_id)
-                await asyncio.sleep(0.25)
-                total_input_chars += len(built.prompt_text)
-                raw_reply = await self._driver.send_prompt(
-                    built.prompt_text,
-                    new_chat=new_chat,
-                    timeout_s=cfg.reply_timeout_seconds,
-                    stable_s=cfg.reply_stable_seconds,
-                    cancel_check=_cancel_check,
-                )
-                if not raw_reply.strip():
+            if self._provider_manager is None:
+                (
+                    content_blocks,
+                    tool_calls,
+                    stop_reason,
+                    raw_reply,
+                    in_tokens,
+                    out_tokens,
+                ) = await self._run_webchat_attempt(job, built, cfg, _cancel_check)
+            else:
+                candidates = self._provider_manager.get_ordered_candidates()
+                if not candidates:
                     raise BrowserUnavailableError(
-                        "Webchat returned an empty reply after retry.",
-                        bridge_state="ready",
+                        "All configured AI providers are disabled, cooling down, or "
+                        "out of tokens. Add or reset a provider in the dashboard.",
+                        bridge_state="error",
                     )
 
-            parsed = parse_reply(raw_reply, job.request.tools)
-            if parsed.validation_errors:
-                correction_prompt = build_correction_prompt(
-                    parsed.validation_errors, job.request.tools
+                auto_failover = getattr(cfg, "auto_failover", True)
+                content_blocks = []
+                tool_calls = []
+                stop_reason = "end_turn"
+                raw_reply = ""
+                in_tokens = 0
+                out_tokens = 0
+                succeeded = False
+
+                for idx, prov in enumerate(candidates):
+                    if await _cancel_check():
+                        raise asyncio.CancelledError("Job cancelled during failover.")
+                    has_next = auto_failover and (idx + 1 < len(candidates))
+                    try:
+                        if prov.kind == "webchat":
+                            if hasattr(self._driver, "get_state"):
+                                dstate = str(
+                                    self._driver.get_state().get("bridge_state", "ready")
+                                )
+                                if has_next and dstate != "ready":
+                                    raise BrowserUnavailableError(
+                                        f"WebChat driver is {dstate}",
+                                        bridge_state=dstate,
+                                    )
+                            (
+                                content_blocks,
+                                tool_calls,
+                                stop_reason,
+                                raw_reply,
+                                in_tokens,
+                                out_tokens,
+                            ) = await self._run_webchat_attempt(job, built, cfg, _cancel_check)
+                        else:
+                            api_res = await execute_api_provider(
+                                prov,
+                                job.request,
+                                obsidian_context=obsidian_context,
+                                timeout_s=float(cfg.reply_timeout_seconds),
+                                max_tool_result_chars=cfg.max_tool_result_chars,
+                            )
+                            content_blocks = api_res.content_blocks
+                            tool_calls = api_res.tool_calls
+                            stop_reason = api_res.stop_reason
+                            raw_reply = api_res.reply_text
+                            in_tokens = api_res.input_tokens or max(
+                                1, len(built.prompt_text) // 4
+                            )
+                            out_tokens = api_res.output_tokens or max(1, len(raw_reply) // 4)
+
+                        _, became_exhausted = self._provider_manager.record_usage(
+                            prov.id,
+                            input_tokens=in_tokens,
+                            output_tokens=out_tokens,
+                        )
+                        if became_exhausted:
+                            await self._emit_event(
+                                "provider_exhausted",
+                                {"provider_id": prov.id, "provider_name": prov.name},
+                            )
+                        used_provider_id = prov.id
+                        used_provider_name = prov.name
+                        used_provider_model = prov.model or job.request.model
+                        succeeded = True
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except (
+                        ProviderQuotaError,
+                        ProviderAuthError,
+                        ProviderTransientError,
+                        BrowserUnavailableError,
+                        TimeoutError,
+                    ) as exc:
+                        reason = redact_secrets(str(exc))
+                        if isinstance(exc, ProviderQuotaError):
+                            if exc.is_permanent:
+                                self._provider_manager.mark_exhausted(prov.id, reason)
+                            else:
+                                self._provider_manager.mark_cooldown(
+                                    prov.id, exc.retry_after_s, reason
+                                )
+                        elif isinstance(exc, ProviderAuthError):
+                            self._provider_manager.mark_exhausted(prov.id, reason)
+                        elif (
+                            isinstance(exc, BrowserUnavailableError)
+                            and exc.bridge_state in _AUTO_PAUSE_STATES
+                        ):
+                            self._provider_manager.mark_cooldown(prov.id, 120.0, reason)
+                        else:
+                            self._provider_manager.mark_cooldown(prov.id, 45.0, reason)
+
+                        if not has_next:
+                            raise
+
+                        next_prov = candidates[idx + 1]
+                        if failover_from is None:
+                            failover_from = prov.name
+                        logger.warning(
+                            "Provider %s failed (%s); failing over to %s",
+                            prov.name,
+                            reason,
+                            next_prov.name,
+                        )
+                        if (
+                            self._obsidian_brain is not None
+                            and getattr(cfg, "obsidian_enabled", True)
+                        ):
+                            self._obsidian_brain.record_failover_handoff(
+                                from_provider=prov.name,
+                                to_provider=next_prov.name,
+                                reason=reason,
+                                last_user_text=built.last_user_text,
+                            )
+                            obsidian_context = self._obsidian_brain.build_context_snippet(
+                                built.last_user_text,
+                                max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
+                            )
+                            await self._emit_event(
+                                "obsidian_updated",
+                                {"path": "Handoffs/Latest-Handoff.md"},
+                            )
+                        await self._emit_event(
+                            "provider_switched",
+                            {
+                                "job_id": job.job_id,
+                                "from_provider": prov.name,
+                                "to_provider": next_prov.name,
+                                "reason": reason,
+                            },
+                        )
+
+                if not succeeded:  # pragma: no cover
+                    raise BrowserUnavailableError(
+                        "No provider completed request.", bridge_state="error"
+                    )
+
+            if (
+                self._obsidian_brain is not None
+                and getattr(cfg, "obsidian_enabled", True)
+                and (tool_calls or len(raw_reply) >= 40)
+            ):
+                self._obsidian_brain.record_turn_summary(
+                    provider_name=used_provider_name or "WebChat",
+                    model=used_provider_model,
+                    last_user_text=built.last_user_text,
+                    tool_calls=tool_calls,
+                    reply_text=raw_reply,
+                    tokens_in=in_tokens,
+                    tokens_out=out_tokens,
                 )
-                total_input_chars += len(correction_prompt)
-                retry_reply = await self._driver.send_prompt(
-                    correction_prompt,
-                    new_chat=False,
-                    timeout_s=cfg.reply_timeout_seconds,
-                    stable_s=cfg.reply_stable_seconds,
-                    cancel_check=_cancel_check,
-                )
-                retry_parsed = parse_reply(retry_reply, job.request.tools)
-                raw_reply = retry_reply
-                if not retry_parsed.validation_errors:
-                    parsed = retry_parsed
-                else:
-                    parsed.content_blocks = [{"type": "text", "text": retry_reply}]
-                    parsed.tool_calls = []
-                    parsed.stop_reason = "end_turn"
 
             latency_ms = int((time.monotonic() - started_mono) * 1000)
-            tokens_est = {
-                "input": max(1, total_input_chars // 4),
-                "output": max(1, len(raw_reply) // 4),
-            }
+            tokens_est = {"input": in_tokens, "output": out_tokens}
             self._last_successful_reply_at = _utc_now_iso()
 
             await self._finalize_log(
                 job,
                 status="done",
                 reply_text=raw_reply,
-                tool_calls=parsed.tool_calls,
-                stop_reason=parsed.stop_reason,
+                tool_calls=tool_calls,
+                stop_reason=stop_reason,
                 tokens_est=tokens_est,
                 latency_ms=latency_ms,
+                provider_id=used_provider_id,
+                provider_name=used_provider_name,
+                failover_from=failover_from,
             )
             await self._emit_event(
                 "job_finished",
                 {
                     "job_id": job.job_id,
                     "latency_ms": latency_ms,
-                    "stop_reason": parsed.stop_reason,
-                    "tool_calls": len(parsed.tool_calls),
+                    "stop_reason": stop_reason,
+                    "tool_calls": len(tool_calls),
+                    "provider_name": used_provider_name,
+                    "failover_from": failover_from,
                 },
             )
 
             result = JobResult(
                 job_id=job.job_id,
-                content_blocks=parsed.content_blocks,
-                stop_reason=parsed.stop_reason,
-                tool_calls=parsed.tool_calls,
+                content_blocks=content_blocks,
+                stop_reason=stop_reason,
+                tool_calls=tool_calls,
                 reply_text=raw_reply,
                 tokens_est=tokens_est,
                 latency_ms=latency_ms,

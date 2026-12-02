@@ -273,10 +273,17 @@ _TURN_FOOTER_AGENT = (
 )
 
 
-def _assemble_prompt(system_text: str, tools_section: str, convo_lines: list[str]) -> str:
+def _assemble_prompt(
+    system_text: str,
+    tools_section: str,
+    convo_lines: list[str],
+    extra_context: str = "",
+) -> str:
     sections: list[str] = []
     if system_text:
         sections.append(f"## Context & Role\n{system_text}")
+    if extra_context:
+        sections.append(extra_context.strip())
     if tools_section:
         sections.append(tools_section)
     if convo_lines:
@@ -333,17 +340,19 @@ def build_prompt(
     request: MessagesRequest | CountTokensRequest,
     max_tool_result_chars: int = 12000,
     max_prompt_chars: int = 48000,
+    extra_context: str = "",
 ) -> BuiltPrompt:
     """Flatten system, tools, and conversation messages into a bounded webchat prompt."""
     raw_system_text = _flatten_system(request.system)
     system_text = raw_system_text
     tools_section = _format_tools_section(request)
+    brain_context = extra_context.strip()
 
     convo_lines = _render_convo_lines(
         request.messages,
         max_tool_result_chars=max_tool_result_chars,
     )
-    prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+    prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
 
     if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars:
         # Pass 1: Compact tool payloads/results/prose older than the last 4 turns.
@@ -355,7 +364,7 @@ def build_prompt(
             old_tool_use_chars=240,
             old_text_chars=1200,
         )
-        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
 
     if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars:
         # Pass 2: Collapse middle turns, preserving first user task + last 4 turns.
@@ -368,7 +377,7 @@ def build_prompt(
             old_text_chars=800,
             keep_middle_window=4,
         )
-        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
 
     if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars and len(request.messages) > 3:
         # Pass 2b: Keep only first turn + last 2 turns if still over budget.
@@ -381,16 +390,18 @@ def build_prompt(
             old_text_chars=600,
             keep_middle_window=2,
         )
-        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+        prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
 
     if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars and system_text:
         # Pass 3: Compact oversized system instructions while keeping head & tail rules.
         convo_section = "## Conversation\n" + "\n\n".join(convo_lines) if convo_lines else ""
-        overhead = len(tools_section) + len(convo_section) + len(_TURN_FOOTER) + 64
+        overhead = (
+            len(tools_section) + len(convo_section) + len(brain_context) + len(_TURN_FOOTER) + 64
+        )
         sys_budget = max(2000, max_prompt_chars - overhead)
         if len(system_text) > sys_budget:
             system_text = _truncate_text(system_text, sys_budget)
-            prompt_text = _assemble_prompt(system_text, tools_section, convo_lines)
+            prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
 
     last_user_text = _extract_last_user_text(request, max_tool_result_chars)
     n_tools = len(request.tools) if request.tools else 0
