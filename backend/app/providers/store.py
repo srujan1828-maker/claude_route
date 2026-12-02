@@ -30,17 +30,15 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "label": "NVIDIA NIM",
         "kind": "openai_compatible",
         "base_url": "https://integrate.api.nvidia.com/v1",
-        "default_model": "deepseek-ai/deepseek-v4.1-flash",
+        "default_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "suggested_models": [
-            "deepseek-ai/deepseek-v4.1-flash",
-            "nvidia/nemotron-3-ultra-550b-a55b",
             "nvidia/nemotron-3.5-lightning-30b-a3b",
-            "moonshotai/kimi-k3",
             "minimaxai/minimax-m3.1-flash",
-            "minimaxai/minimax-m2.7",
-            "mistralai/mistral-large-3-675b-instruct-2512",
-            "qwen/qwen3.5-397b-a17b",
-            "deepseek-ai/deepseek-r1",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "moonshotai/kimi-k3.1-pro",
+            "mistralai/mistral-large-4-1t-a52b",
+            "z-ai/glm-5.3-flash",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         ],
         "requires_key": True,
     },
@@ -90,12 +88,12 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "label": "OpenRouter",
         "kind": "openai_compatible",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "deepseek/deepseek-r1",
+        "default_model": "deepseek/deepseek-v4.1-flash",
         "suggested_models": [
-            "deepseek/deepseek-r1",
-            "google/gemini-2.5-flash",
-            "x-ai/grok-3-mini-beta",
-            "anthropic/claude-sonnet-4",
+            "deepseek/deepseek-v4.1-flash",
+            "google/gemini-3.8-flash",
+            "x-ai/grok-4.7",
+            "anthropic/claude-sonnet-5.5",
         ],
         "requires_key": True,
     },
@@ -436,6 +434,7 @@ class ProviderManager:
             rec = self._providers.get(provider_id)
             if rec is None:
                 return None
+            config_changed = False
             if req.name is not None:
                 rec.name = req.name.strip()
             if req.preset is not None:
@@ -443,13 +442,18 @@ class ProviderManager:
             if req.kind is not None:
                 rec.kind = req.kind
             if req.base_url is not None:
-                rec.base_url = req.base_url.strip()
+                new_base = req.base_url.strip()
+                if new_base != rec.base_url:
+                    rec.base_url = new_base
+                    config_changed = True
             if req.model is not None:
-                rec.model = req.model.strip()
+                new_model = req.model.strip()
+                if new_model != rec.model:
+                    rec.model = new_model
+                    config_changed = True
             if req.api_key is not None and req.api_key.strip():
                 rec.api_key = req.api_key.strip()
-                rec.last_error = None
-                rec.cooldown_until_epoch = None
+                config_changed = True
             if req.enabled is not None:
                 rec.enabled = req.enabled
             if req.priority is not None:
@@ -460,6 +464,11 @@ class ProviderManager:
                     rec.exhausted = False
             if req.target_site is not None:
                 rec.target_site = req.target_site.strip() or None
+            if config_changed:
+                rec.last_error = None
+                rec.cooldown_until_epoch = None
+                if rec.token_limit == 0 or rec.total_tokens_used < rec.token_limit:
+                    rec.exhausted = False
             self._persist_locked()
             return rec.to_public()
 

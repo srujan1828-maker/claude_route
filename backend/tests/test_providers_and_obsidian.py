@@ -17,11 +17,12 @@ from app.models import (
     MessageInput,
     MessagesRequest,
     ProviderCreateRequest,
+    ProviderUpdateRequest,
     RuntimeConfig,
     ToolDef,
 )
 from app.obsidian import ObsidianBrain
-from app.providers.clients import ProviderQuotaError, execute_api_provider
+from app.providers.clients import ProviderConfigError, ProviderQuotaError, execute_api_provider
 from app.providers.store import ProviderManager
 from app.storage.redaction import redact_secrets
 
@@ -67,19 +68,27 @@ def test_nvidia_nim_and_all_provider_presets_available() -> None:
 
     nim = PROVIDER_PRESETS["nvidia"]
     assert nim["base_url"] == "https://integrate.api.nvidia.com/v1"
-    assert nim["default_model"] == "deepseek-ai/deepseek-v4.1-flash"
+    assert nim["default_model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
     for slug in (
-        "deepseek-ai/deepseek-v4.1-flash",
-        "nvidia/nemotron-3-ultra-550b-a55b",
         "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "moonshotai/kimi-k3",
         "minimaxai/minimax-m3.1-flash",
-        "minimaxai/minimax-m2.7",
-        "mistralai/mistral-large-3-675b-instruct-2512",
-        "qwen/qwen3.5-397b-a17b",
-        "deepseek-ai/deepseek-r1",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "moonshotai/kimi-k3.1-pro",
+        "mistralai/mistral-large-4-1t-a52b",
+        "z-ai/glm-5.3-flash",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     ):
         assert slug in nim["suggested_models"]
+
+    or_preset = PROVIDER_PRESETS["openrouter"]
+    assert or_preset["default_model"] == "deepseek/deepseek-v4.1-flash"
+    for oslug in (
+        "deepseek/deepseek-v4.1-flash",
+        "google/gemini-3.8-flash",
+        "x-ai/grok-4.7",
+        "anthropic/claude-sonnet-5.5",
+    ):
+        assert oslug in or_preset["suggested_models"]
 
     gem = PROVIDER_PRESETS["gemini"]
     assert gem["default_model"] == "gemini-4-neon"
@@ -948,3 +957,106 @@ def test_admin_webchat_test_includes_last_error_and_cors_allows_delete(tmp_path:
         )
         assert preflight.status_code == 204
         assert "DELETE" in preflight.headers.get("access-control-allow-methods", "")
+
+
+@pytest.mark.asyncio
+async def test_410_gone_marks_provider_exhausted_until_model_updated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    nim = pm.create(
+        ProviderCreateRequest(
+            name="NVIDIA NIM",
+            preset="nvidia",
+            kind="openai_compatible",
+            model="deepseek-ai/deepseek-v4.1-flash",
+            api_key="nvapi-SecretTestKey1234567890",
+            priority=10,
+        )
+    )
+    fallback = pm.create(
+        ProviderCreateRequest(
+            name="OpenRouter",
+            preset="openrouter",
+            kind="openai_compatible",
+            model="deepseek/deepseek-v4.1-flash",
+            api_key="sk-or-v1-SecretKey1234567890",
+            priority=20,
+        )
+    )
+
+    def _gone_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            410,
+            json={"title": "Gone", "status": 410, "detail": "Model reached end of life"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gone_handler)) as client:
+        with pytest.raises(ProviderConfigError, match="410"):
+            await execute_api_provider(
+                pm.get(nim.id),  # type: ignore[arg-type]
+                MessagesRequest(messages=[MessageInput(role="user", content="Hi")]),
+                client=client,
+            )
+
+    calls: list[str] = []
+
+    async def fake_execute(prov: Any, req: MessagesRequest, **kwargs: Any) -> Any:
+        calls.append(prov.id)
+        if prov.id == nim.id:
+            raise ProviderConfigError("NVIDIA NIM model/endpoint rejected (410): Gone")
+        from app.providers.clients import ProviderCallResult
+
+        return ProviderCallResult(
+            content_blocks=[{"type": "text", "text": "Recovered on OpenRouter"}],
+            tool_calls=[],
+            stop_reason="end_turn",
+            reply_text="Recovered on OpenRouter",
+            input_tokens=10,
+            output_tokens=5,
+        )
+
+    monkeypatch.setattr("app.jobs.execute_api_provider", fake_execute)
+
+    class UnusedDriver:
+        async def send_prompt(self, prompt: str, **kwargs: Any) -> str:
+            raise AssertionError("Should not reach driver")
+
+    class DummyLogStore:
+        async def append(self, rec: Any) -> None:
+            pass
+
+    mgr = JobManager(
+        UnusedDriver(),
+        DummyLogStore(),
+        RuntimeConfig(auto_failover=True),
+        provider_manager=pm,
+    )
+    await mgr.start()
+    try:
+        res = await mgr.submit_and_wait(
+            MessagesRequest(messages=[MessageInput(role="user", content="Ping")]),
+            "ip_hash",
+        )
+        assert res.reply_text == "Recovered on OpenRouter"
+        assert calls == [nim.id, fallback.id]
+        nim_view = next(p for p in pm.list_public() if p.id == nim.id)
+        assert nim_view.status == "exhausted"
+
+        # Subsequent request skips the 410-exhausted provider cleanly instead of retrying every 45s.
+        res2 = await mgr.submit_and_wait(
+            MessagesRequest(messages=[MessageInput(role="user", content="Ping 2")]),
+            "ip_hash",
+        )
+        assert res2.reply_text == "Recovered on OpenRouter"
+        assert calls == [nim.id, fallback.id, fallback.id]
+
+        # Updating the model revives the exhausted provider immediately.
+        revived = pm.update(
+            nim.id, ProviderUpdateRequest(model="nvidia/nemotron-3.5-lightning-30b-a3b")
+        )
+        assert revived is not None
+        assert revived.status == "ready"
+        assert revived.last_error is None
+    finally:
+        await mgr.stop()

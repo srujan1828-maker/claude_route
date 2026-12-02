@@ -88,7 +88,7 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
   const [name, setName] = useState("NVIDIA NIM");
   const [kind, setKind] = useState<ProviderKind>("openai_compatible");
   const [baseUrl, setBaseUrl] = useState("https://integrate.api.nvidia.com/v1");
-  const [model, setModel] = useState("deepseek-ai/deepseek-v4.1-flash");
+  const [model, setModel] = useState("nvidia/nemotron-3.5-lightning-30b-a3b");
   const [apiKey, setApiKey] = useState("");
   const [tokenLimit, setTokenLimit] = useState("0");
   const [creating, setCreating] = useState(false);

@@ -41,6 +41,10 @@ class ProviderAuthError(RuntimeError):
     """Raised when a provider rejects an API key (401/403)."""
 
 
+class ProviderConfigError(RuntimeError):
+    """Raised when a provider rejects the configured model or endpoint (404/410)."""
+
+
 class ProviderTransientError(RuntimeError):
     """Raised on temporary HTTP 5xx, network timeout, or malformed upstream response."""
 
@@ -125,6 +129,11 @@ def _raise_for_provider_http_error(
     if status in (401, 403):
         raise ProviderAuthError(
             redact_secrets(f"{pname} authentication failed ({status}): {msg}")
+        )
+
+    if status in (404, 410):
+        raise ProviderConfigError(
+            redact_secrets(f"{pname} model/endpoint rejected ({status}): {msg}")
         )
 
     if status >= 500:

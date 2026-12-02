@@ -20,6 +20,7 @@ from app.bridge.webchat import BrowserUnavailableError
 from app.models import CurrentJobInfo, LogRecord, MessagesRequest, RequestSummary, RuntimeConfig
 from app.providers.clients import (
     ProviderAuthError,
+    ProviderConfigError,
     ProviderQuotaError,
     ProviderTransientError,
     execute_api_provider,
@@ -770,6 +771,7 @@ class JobManager:
                     except (
                         ProviderQuotaError,
                         ProviderAuthError,
+                        ProviderConfigError,
                         ProviderTransientError,
                         BrowserUnavailableError,
                         TimeoutError,
@@ -782,7 +784,7 @@ class JobManager:
                                 self._provider_manager.mark_cooldown(
                                     prov.id, exc.retry_after_s, reason
                                 )
-                        elif isinstance(exc, ProviderAuthError):
+                        elif isinstance(exc, (ProviderAuthError, ProviderConfigError)):
                             self._provider_manager.mark_exhausted(prov.id, reason)
                         elif (
                             isinstance(exc, BrowserUnavailableError)

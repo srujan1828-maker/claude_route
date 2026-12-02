@@ -35,6 +35,10 @@ class ProviderAuthError(RuntimeError):
     pass
 
 
+class ProviderConfigError(RuntimeError):
+    pass
+
+
 class ProviderTransientError(RuntimeError):
     pass
 
@@ -313,6 +317,12 @@ async def test_post_messages_streaming_text_and_tool_use_sse() -> None:
             502,
             "api_error",
             "sk-ant-secretkey1234567890",
+        ),
+        (
+            ProviderConfigError("Model retired nvapi-secretkey1234567890"),
+            502,
+            "api_error",
+            "nvapi-secretkey1234567890",
         ),
         (
             ProviderTransientError("Upstream 503 gsk_secretkey1234567890"),

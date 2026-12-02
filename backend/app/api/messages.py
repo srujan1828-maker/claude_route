@@ -93,6 +93,10 @@ def _map_execution_error(exc: Exception) -> JSONResponse:
         msg = redact_secrets(str(exc)) or "Upstream AI provider authentication failed."
         return anthropic_error(502, "api_error", msg)
 
+    if exc_name == "ProviderConfigError":
+        msg = redact_secrets(str(exc)) or "Upstream AI provider model or endpoint is unavailable."
+        return anthropic_error(502, "api_error", msg)
+
     if exc_name == "ProviderTransientError":
         msg = redact_secrets(str(exc)) or "Upstream AI provider temporarily unavailable."
         return anthropic_error(503, "overloaded_error", msg)
