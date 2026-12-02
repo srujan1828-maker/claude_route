@@ -70,6 +70,45 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
   return chrome.tabs.get(tabId);
 }
 
+function isRestrictedUrl(url) {
+  if (!url || typeof url !== "string") return true;
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  return /^(chrome|chrome-error|chrome-extension|edge|about|devtools|view-source|file):/i.test(
+    trimmed
+  );
+}
+
+/**
+ * The popup exposes a `singleChat` ("Reuse one chat") toggle that defaults to true
+ * so prompts stay in the user's open conversation even when backend `conversation_mode`
+ * is `"new_chat"`. Uncheck `singleChat` in the popup to honor `msg.new_chat`.
+ */
+function resolveUseNewChat(extCfg, msg) {
+  if (extCfg && extCfg.singleChat) {
+    return false;
+  }
+  return Boolean(msg && msg.new_chat);
+}
+
+function formatTabAccessError(err, tabUrl, siteConfig, targetSite) {
+  const rawMsg = err?.message || String(err);
+  const effectiveUrl =
+    tabUrl || (siteConfig && siteConfig.url) || SITE_URLS[targetSite] || "";
+  if (
+    /cannot access contents of the page|manifest must request permission|cannot access a chrome/i.test(
+      rawMsg
+    )
+  ) {
+    return (
+      `${rawMsg} (tab=${effectiveUrl || "unknown"}). ` +
+      "Open chrome://extensions -> WebChat Bridge Connector -> Details -> Site access -> Allow on all sites, " +
+      "and make sure the target AI tab is on an https:// page (not chrome:// or chrome-error://)."
+    );
+  }
+  return effectiveUrl ? `${rawMsg} (tab=${effectiveUrl})` : rawMsg;
+}
+
 async function ensureContentScript(tabId) {
   try {
     const res = await chrome.tabs.sendMessage(tabId, { type: "ping" });
@@ -92,11 +131,18 @@ async function findOrOpenTargetTab(siteConfig, targetSite, activate = false) {
     SITE_URLS[targetSite] ||
     SITE_URLS.gemini;
   const origin = new URL(targetUrl).origin;
-  const tabs = await chrome.tabs.query({ url: `${origin}/*` });
+  const allTabs = await chrome.tabs.query({ url: `${origin}/*` });
+  const tabs = (allTabs || []).filter(
+    (t) => !isRestrictedUrl(t?.url || t?.pendingUrl)
+  );
 
   let tab =
     tabs.find((t) => t.active) ||
-    tabs.find((t) => typeof t.url === "string" && t.url.startsWith(targetUrl.replace(/\/$/, ""))) ||
+    tabs.find(
+      (t) =>
+        typeof t.url === "string" &&
+        t.url.startsWith(targetUrl.replace(/\/$/, ""))
+    ) ||
     tabs[0];
 
   if (!tab) {
@@ -106,27 +152,52 @@ async function findOrOpenTargetTab(siteConfig, targetSite, activate = false) {
     await chrome.tabs.update(tab.id, { active: true });
   }
 
-  await ensureContentScript(tab.id);
+  const tabUrl = tab?.url || tab?.pendingUrl || "";
+  if (isRestrictedUrl(tabUrl)) {
+    const restrictedErr = new Error(
+      `Target tab has restricted URL (${tabUrl || "empty"}) instead of ${targetUrl}.`
+    );
+    restrictedErr.tabUrl = tabUrl;
+    throw restrictedErr;
+  }
+
+  try {
+    await ensureContentScript(tab.id);
+  } catch (err) {
+    if (err && typeof err === "object") {
+      err.tabUrl = tabUrl;
+    }
+    throw err;
+  }
   return tab;
 }
 
-async function reportTabHealth(siteConfig, targetSite) {
+async function reportTabHealth(siteConfig, targetSite, activate = false) {
+  let tab = null;
   try {
-    const tab = await findOrOpenTargetTab(siteConfig, targetSite, false);
+    tab = await findOrOpenTargetTab(siteConfig, targetSite, activate);
     const res = await chrome.tabs.sendMessage(tab.id, {
       type: "check_health",
       site_config: siteConfig,
     });
+    if (!res || typeof res !== "object") {
+      throw new Error("Content script did not respond to health check.");
+    }
     runtimeStatus.bridgeState = res.bridge_state || "error";
     runtimeStatus.lastError = res.error || null;
     runtimeStatus.currentUrl = res.current_url || tab.url || "";
-    runtimeStatus.targetSite = targetSite;
+    runtimeStatus.targetSite = targetSite || runtimeStatus.targetSite;
     return res;
   } catch (err) {
-    const msg = err?.message || String(err);
+    const tabUrl = tab?.url || err?.tabUrl || "";
+    const msg = formatTabAccessError(err, tabUrl, siteConfig, targetSite);
     runtimeStatus.bridgeState = "error";
     runtimeStatus.lastError = msg;
-    return { bridge_state: "error", current_url: "", error: msg };
+    if (tabUrl) {
+      runtimeStatus.currentUrl = tabUrl;
+    }
+    runtimeStatus.targetSite = targetSite || runtimeStatus.targetSite;
+    return { bridge_state: "error", current_url: tabUrl, error: msg };
   }
 }
 
@@ -135,11 +206,18 @@ async function handleBackendMessage(msg) {
 
   if (msg.type === "welcome") {
     activeSiteConfig = msg.site_config || activeSiteConfig;
-    const targetSite = msg.target_site || (await getConfig()).targetSite;
+    const cfg = await getConfig();
+    const targetSite = msg.target_site || cfg.targetSite;
     runtimeStatus.targetSite = targetSite;
+    runtimeStatus.singleChat = cfg.singleChat;
     await chrome.storage.local.set({ targetSite });
     const health = await reportTabHealth(activeSiteConfig, targetSite);
-    sendWs({ type: "hello", ext_version: EXT_VERSION, ...health });
+    sendWs({
+      type: "hello",
+      ext_version: EXT_VERSION,
+      single_chat: cfg.singleChat,
+      ...health,
+    });
     return;
   }
 
@@ -148,8 +226,7 @@ async function handleBackendMessage(msg) {
     const targetSite = msg.target_site || "gemini";
     runtimeStatus.targetSite = targetSite;
     await chrome.storage.local.set({ targetSite });
-    await findOrOpenTargetTab(activeSiteConfig, targetSite, true);
-    const health = await reportTabHealth(activeSiteConfig, targetSite);
+    const health = await reportTabHealth(activeSiteConfig, targetSite, true);
     sendWs({ type: "state_update", ...health });
     return;
   }
@@ -235,7 +312,8 @@ async function handleBackendMessage(msg) {
     activeSiteConfig = msg.site_config || activeSiteConfig;
     try {
       const extCfg = await getConfig();
-      const useNewChat = extCfg.singleChat ? false : Boolean(msg.new_chat);
+      const useNewChat = resolveUseNewChat(extCfg, msg);
+      runtimeStatus.singleChat = extCfg.singleChat;
       // Activate tab inside Chrome window (without focusing OS window) so Chrome doesn't throttle background timers.
       const tab = await findOrOpenTargetTab(activeSiteConfig, msg.target_site, true);
       const result = await new Promise((resolve, reject) => {
@@ -322,7 +400,12 @@ async function handleBackendMessage(msg) {
         });
       }
     } catch (err) {
-      const errText = err?.message || String(err);
+      const errText = formatTabAccessError(
+        err,
+        err?.tabUrl || "",
+        activeSiteConfig,
+        msg.target_site
+      );
       runtimeStatus.bridgeState = "error";
       runtimeStatus.lastError = errText;
       sendWs({
@@ -446,17 +529,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
   if (msg.type === "popup_get_state") {
     getConfig().then((cfg) => {
+      runtimeStatus.singleChat = cfg.singleChat;
       sendResponse({ config: cfg, status: { ...runtimeStatus, extVersion: EXT_VERSION } });
     });
     return true;
   }
   if (msg.type === "popup_save_and_connect") {
+    const singleChat = Boolean(msg.singleChat);
+    runtimeStatus.singleChat = singleChat;
     chrome.storage.local
       .set({
         backendUrl: msg.backendUrl,
         apiKey: msg.apiKey,
         targetSite: msg.targetSite,
-        singleChat: Boolean(msg.singleChat),
+        singleChat,
       })
       .then(() => connectWebSocket(true))
       .then(() => sendResponse({ ok: true, status: { ...runtimeStatus, extVersion: EXT_VERSION } }));
@@ -468,7 +554,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         findOrOpenTargetTab(activeSiteConfig, msg.targetSite || cfg.targetSite, true)
       )
       .then((tab) => sendResponse({ ok: true, url: tab.url }))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      .catch((err) => {
+        const errText = formatTabAccessError(
+          err,
+          err?.tabUrl || "",
+          activeSiteConfig,
+          msg.targetSite
+        );
+        runtimeStatus.bridgeState = "error";
+        runtimeStatus.lastError = errText;
+        sendResponse({
+          ok: false,
+          error: errText,
+          status: { ...runtimeStatus, extVersion: EXT_VERSION },
+        });
+      });
     return true;
   }
   if (msg.type === "popup_check_health") {
@@ -484,3 +584,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 void connectWebSocket(false);
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    DEFAULTS,
+    isRestrictedUrl,
+    resolveUseNewChat,
+    formatTabAccessError,
+    findOrOpenTargetTab,
+    reportTabHealth,
+    handleBackendMessage,
+    getConfig,
+    runtimeStatus,
+  };
+}

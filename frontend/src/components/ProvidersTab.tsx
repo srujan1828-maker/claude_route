@@ -85,28 +85,71 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
   const [tokenLimit, setTokenLimit] = useState("0");
   const [creating, setCreating] = useState(false);
 
-  // Inline edit drawer state for key / token limit / model
+  // Inline edit drawer state for name / base_url / key / token limit / model
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editBaseUrl, setEditBaseUrl] = useState("");
   const [editKey, setEditKey] = useState("");
   const [editModel, setEditModel] = useState("");
   const [editLimit, setEditLimit] = useState("0");
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetchProviders();
-      setProviders(res.providers);
-      setPresets(res.presets || {});
-      setAutoFailover(Boolean(res.auto_failover));
-    } catch (err) {
-      onError(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [onError]);
+  const load = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
+      try {
+        const res = await fetchProviders();
+        setProviders(res.providers);
+        setPresets(res.presets || {});
+        setAutoFailover(Boolean(res.auto_failover));
+      } catch (err) {
+        onError(err);
+      } finally {
+        if (!opts?.silent) setLoading(false);
+      }
+    },
+    [onError]
+  );
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    const refreshEvents = new Set([
+      "providers_updated",
+      "provider_exhausted",
+      "provider_switched",
+      "job_finished",
+      "config_updated",
+    ]);
+    const es = new EventSource("/api/bridge/events");
+    const onPayload = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as { type?: string };
+        if (parsed?.type && refreshEvents.has(parsed.type)) {
+          void load({ silent: true });
+        }
+      } catch {
+        // Ignore keepalive frames
+      }
+    };
+    es.addEventListener("bridge_event", (ev) => {
+      if (ev instanceof MessageEvent && typeof ev.data === "string") {
+        onPayload(ev.data);
+      }
+    });
+    es.onmessage = (ev) => {
+      if (typeof ev.data === "string") onPayload(ev.data);
+    };
+
+    const timer = setInterval(() => {
+      void load({ silent: true });
+    }, 8000);
+
+    return () => {
+      clearInterval(timer);
+      es.close();
+    };
   }, [load]);
 
   const applyPreset = (p: ProviderPreset) => {
@@ -179,6 +222,10 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
       setProviders(res.providers);
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to reorder providers",
+      });
     } finally {
       setBusyId(null);
     }
@@ -188,9 +235,13 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
     setBusyId(prov.id);
     try {
       await updateProvider(prov.id, { enabled: !prov.enabled });
-      await load();
+      await load({ silent: true });
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to update provider",
+      });
     } finally {
       setBusyId(null);
     }
@@ -202,9 +253,13 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
     try {
       await resetProvider(prov.id);
       setFeedback({ type: "ok", text: `Reset token usage and cooldown for ${prov.name}.` });
-      await load();
+      await load({ silent: true });
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to reset provider",
+      });
     } finally {
       setBusyId(null);
     }
@@ -223,7 +278,7 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
       } else {
         setFeedback({
           type: "err",
-          text: `${prov.name} test failed: ${res.error || res.bridge_state || "Unavailable"}`,
+          text: `${prov.name} test failed: ${res.error || res.last_error || res.bridge_state || "Unavailable"}`,
         });
       }
     } catch (err) {
@@ -242,20 +297,30 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
     try {
       await deleteProvider(prov.id);
       setFeedback({ type: "ok", text: `Removed provider ${prov.name}.` });
-      await load();
+      await load({ silent: true });
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to remove provider",
+      });
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleSaveEdit = async (provId: string) => {
-    setBusyId(provId);
+  const handleSaveEdit = async (prov: ProviderConfigView) => {
+    if (!editName.trim()) {
+      setFeedback({ type: "err", text: "Provider display name cannot be empty." });
+      return;
+    }
+    setBusyId(prov.id);
     setFeedback(null);
     try {
       const limitVal = Math.max(0, Number.parseInt(editLimit || "0", 10) || 0);
-      await updateProvider(provId, {
+      await updateProvider(prov.id, {
+        name: editName.trim(),
+        ...(prov.kind !== "webchat" ? { base_url: editBaseUrl.trim() } : {}),
         model: editModel.trim(),
         token_limit: limitVal,
         ...(editKey.trim() ? { api_key: editKey.trim() } : {}),
@@ -263,9 +328,13 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
       setEditingId(null);
       setEditKey("");
       setFeedback({ type: "ok", text: "Provider settings updated." });
-      await load();
+      await load({ silent: true });
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to save provider settings",
+      });
     } finally {
       setBusyId(null);
     }
@@ -476,6 +545,8 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
                             setEditingId(null);
                           } else {
                             setEditingId(prov.id);
+                            setEditName(prov.name);
+                            setEditBaseUrl(prov.base_url);
                             setEditModel(prov.model);
                             setEditLimit(String(prov.token_limit));
                             setEditKey("");
@@ -522,7 +593,26 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
                   </div>
 
                   {isEditing && (
-                    <div className="mt-3 grid gap-3 border-t border-slate-200 pt-3 text-xs sm:grid-cols-4 dark:border-slate-800">
+                    <div className="mt-3 grid gap-3 border-t border-slate-200 pt-3 text-xs sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-800">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Display Name</span>
+                        <input
+                          type="text"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Base URL</span>
+                        <input
+                          type="text"
+                          value={editBaseUrl}
+                          disabled={prov.kind === "webchat"}
+                          onChange={(e) => setEditBaseUrl(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </label>
                       <label className="space-y-1">
                         <span className="text-[11px] text-slate-500">Model</span>
                         <input
@@ -551,15 +641,20 @@ export function ProvidersTab({ onError }: ProvidersTabProps) {
                         <input
                           type="password"
                           value={editKey}
-                          placeholder={prov.api_key_masked || "Enter API key"}
+                          disabled={prov.kind === "webchat"}
+                          placeholder={
+                            prov.kind === "webchat"
+                              ? "Not required"
+                              : prov.api_key_masked || "Enter API key"
+                          }
                           onChange={(e) => setEditKey(e.target.value)}
-                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
                         />
                       </label>
                       <div className="flex items-end">
                         <button
                           type="button"
-                          onClick={() => void handleSaveEdit(prov.id)}
+                          onClick={() => void handleSaveEdit(prov)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />

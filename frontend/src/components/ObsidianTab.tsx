@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   FileText,
@@ -39,22 +39,36 @@ export function ObsidianTab({ onError }: ObsidianTabProps) {
     text: string;
   } | null>(null);
 
+  const savedContentRef = useRef<string>("");
+  const noteContentRef = useRef<string>(noteContent);
+  noteContentRef.current = noteContent;
+  const selectedPathRef = useRef<string>(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const searchRef = useRef<string>(search);
+  searchRef.current = search;
+  const searchSeqRef = useRef(0);
+
   const loadNote = useCallback(
     async (path: string) => {
       try {
         const res = await readObsidianNote(path);
         setSelectedPath(res.path);
         setNoteContent(res.content);
+        savedContentRef.current = res.content;
       } catch (err) {
         onError(err);
+        setFeedback({
+          type: "err",
+          text: err instanceof Error ? err.message : `Failed to load note "${path}"`,
+        });
       }
     },
     [onError]
   );
 
   const loadOverview = useCallback(
-    async (queryText = "") => {
-      setLoading(true);
+    async (queryText = "", opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
       try {
         const res = await fetchObsidianOverview(queryText);
         setEnabled(res.obsidian_enabled);
@@ -62,25 +76,65 @@ export function ObsidianTab({ onError }: ObsidianTabProps) {
         setMaxChars(String(res.obsidian_max_context_chars));
         setNotes(res.notes);
         if (res.notes.length > 0) {
+          const curPath = selectedPathRef.current;
           const preferred =
-            res.notes.find((n) => n.path === selectedPath)?.path ||
+            res.notes.find((n) => n.path === curPath)?.path ||
             res.notes.find((n) => n.path === "Handoffs/Latest-Handoff.md")?.path ||
             res.notes[0].path;
-          await loadNote(preferred);
+          const isDirty = noteContentRef.current !== savedContentRef.current;
+          if (!opts?.silent || !isDirty) {
+            await loadNote(preferred);
+          }
         }
       } catch (err) {
         onError(err);
+        if (!opts?.silent) {
+          setFeedback({
+            type: "err",
+            text: err instanceof Error ? err.message : "Failed to load Obsidian vault",
+          });
+        }
       } finally {
-        setLoading(false);
+        if (!opts?.silent) setLoading(false);
       }
     },
-    [loadNote, onError, selectedPath]
+    [loadNote, onError]
   );
 
   useEffect(() => {
     void loadOverview("");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadOverview]);
+
+  useEffect(() => {
+    const es = new EventSource("/api/bridge/events");
+    const onPayload = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as { type?: string };
+        if (parsed?.type === "obsidian_updated" || parsed?.type === "provider_switched") {
+          void loadOverview(searchRef.current, { silent: true });
+        }
+      } catch {
+        // Ignore keepalive frames
+      }
+    };
+    es.addEventListener("bridge_event", (ev) => {
+      if (ev instanceof MessageEvent && typeof ev.data === "string") {
+        onPayload(ev.data);
+      }
+    });
+    es.onmessage = (ev) => {
+      if (typeof ev.data === "string") onPayload(ev.data);
+    };
+
+    const timer = setInterval(() => {
+      void loadOverview(searchRef.current, { silent: true });
+    }, 10000);
+
+    return () => {
+      clearInterval(timer);
+      es.close();
+    };
+  }, [loadOverview]);
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,6 +173,7 @@ export function ObsidianTab({ onError }: ObsidianTabProps) {
     setFeedback(null);
     try {
       await writeObsidianNote(selectedPath, noteContent);
+      savedContentRef.current = noteContent;
       const overview = await fetchObsidianOverview(search);
       setNotes(overview.notes);
       setFeedback({ type: "ok", text: `Saved [[${selectedPath}]].` });
@@ -136,18 +191,24 @@ export function ObsidianTab({ onError }: ObsidianTabProps) {
   const handleCreateNote = async () => {
     const clean = newNoteName.trim();
     if (!clean) return;
-    const rel = clean.endsWith(".md") ? clean : `${clean}.md`;
-    setNewNoteName("");
+    const rel = /\.md$/i.test(clean) ? clean : `${clean}.md`;
     const starter = `---\ntags: [shared-brain]\n---\n# ${clean.replace(/\.md$/i, "")}\n\n`;
+    setFeedback(null);
     try {
       await writeObsidianNote(rel, starter);
+      setNewNoteName("");
       const overview = await fetchObsidianOverview(search);
       setNotes(overview.notes);
       setSelectedPath(rel);
       setNoteContent(starter);
+      savedContentRef.current = starter;
       setFeedback({ type: "ok", text: `Created [[${rel}]].` });
     } catch (err) {
       onError(err);
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to create note",
+      });
     }
   };
 
@@ -257,10 +318,23 @@ export function ObsidianTab({ onError }: ObsidianTabProps) {
               type="search"
               value={search}
               onChange={(e) => {
-                setSearch(e.target.value);
-                void fetchObsidianOverview(e.target.value).then((r) =>
-                  setNotes(r.notes)
-                );
+                const q = e.target.value;
+                setSearch(q);
+                const seq = ++searchSeqRef.current;
+                void fetchObsidianOverview(q)
+                  .then((r) => {
+                    if (seq === searchSeqRef.current) {
+                      setNotes(r.notes);
+                    }
+                  })
+                  .catch((err) => {
+                    if (seq !== searchSeqRef.current) return;
+                    onError(err);
+                    setFeedback({
+                      type: "err",
+                      text: err instanceof Error ? err.message : "Failed to search notes",
+                    });
+                  });
               }}
               placeholder="Search notes..."
               className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"

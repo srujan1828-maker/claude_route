@@ -5,13 +5,55 @@ const SECRET_ADMIN_KEY = "super-secret-admin-key-must-never-leak";
 const DASHBOARD_PASSWORD = "test-dashboard-password";
 const MOCK_BACKEND_PORT = 18999;
 
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
 function startMockBackend(): Promise<{
   server: http.Server;
   receivedAdminKeys: string[];
 }> {
   const receivedAdminKeys: string[] = [];
+  const providers: Array<Record<string, unknown>> = [
+    {
+      id: "webchat-bridge",
+      name: "WebChat Bridge (Browser)",
+      preset: "webchat",
+      kind: "webchat",
+      base_url: "",
+      model: "web-bridge",
+      has_api_key: false,
+      api_key_masked: "",
+      enabled: true,
+      priority: 1000,
+      status: "ready",
+      token_limit: 0,
+      used_input_tokens: 0,
+      used_output_tokens: 0,
+      total_tokens_used: 0,
+      requests_count: 1,
+      cooldown_until: null,
+      last_error: null,
+      last_used_at: null,
+      target_site: null,
+    },
+  ];
+  const notes: Record<string, string> = {
+    "Handoffs/Latest-Handoff.md": "# Latest Provider Handoff\n\nInitial handoff state.",
+    "Tasks.md": "# Active Tasks\n\n- [ ] Verify end-to-end dashboard",
+  };
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const adminHeader = req.headers["x-api-key"];
     if (typeof adminHeader === "string") {
       receivedAdminKeys.push(adminHeader);
@@ -143,6 +185,194 @@ function startMockBackend(): Promise<{
       return;
     }
 
+    if (url.startsWith("/admin/providers")) {
+      const cleanPath = url.split("?")[0];
+      if (cleanPath === "/admin/providers" && req.method === "GET") {
+        const ordered = [...providers].sort(
+          (a, b) => Number(a.priority) - Number(b.priority)
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            providers: ordered,
+            presets: {
+              grok: {
+                label: "xAI Grok",
+                kind: "openai_compatible",
+                base_url: "https://api.x.ai/v1",
+                default_model: "grok-3-mini",
+                suggested_models: ["grok-3-mini"],
+                requires_key: true,
+              },
+              gemini: {
+                label: "Google Gemini API",
+                kind: "gemini",
+                base_url: "https://generativelanguage.googleapis.com/v1beta",
+                default_model: "gemini-2.5-flash",
+                suggested_models: ["gemini-2.5-flash"],
+                requires_key: true,
+              },
+            },
+            auto_failover: true,
+          })
+        );
+        return;
+      }
+      if (cleanPath === "/admin/providers" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const created = {
+          id: "prov_mock_1",
+          name: String(body.name || "Grok API"),
+          preset: String(body.preset || "grok"),
+          kind: String(body.kind || "openai_compatible"),
+          base_url: String(body.base_url || "https://api.x.ai/v1"),
+          model: String(body.model || "grok-3-mini"),
+          has_api_key: Boolean(body.api_key),
+          api_key_masked: body.api_key ? "xai-...mock" : "",
+          enabled: body.enabled !== false,
+          priority: 10,
+          status: "ready",
+          token_limit: Number(body.token_limit || 0),
+          used_input_tokens: 0,
+          used_output_tokens: 0,
+          total_tokens_used: 0,
+          requests_count: 0,
+          cooldown_until: null,
+          last_error: null,
+          last_used_at: null,
+          target_site: null,
+        };
+        providers.push(created);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(created));
+        return;
+      }
+      const matchTest = cleanPath.match(/^\/admin\/providers\/([^/]+)\/test$/);
+      if (matchTest && req.method === "POST") {
+        const pid = matchTest[1];
+        if (pid === "webchat-bridge") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              provider_id: pid,
+              bridge_state: "error",
+              last_error: "Extension tab missing host permission",
+              error: "Extension tab missing host permission",
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            provider_id: pid,
+            model: "grok-3-mini",
+            reply: "OK",
+          })
+        );
+        return;
+      }
+      const matchId = cleanPath.match(/^\/admin\/providers\/([^/]+)$/);
+      if (matchId && req.method === "PUT") {
+        const pid = matchId[1];
+        const body = await readJsonBody(req);
+        const found = providers.find((p) => p.id === pid);
+        if (found) {
+          if (typeof body.name === "string") found.name = body.name;
+          if (typeof body.base_url === "string") found.base_url = body.base_url;
+          if (typeof body.model === "string") found.model = body.model;
+          if (typeof body.token_limit === "number") found.token_limit = body.token_limit;
+          if (typeof body.enabled === "boolean") found.enabled = body.enabled;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(found || {}));
+        return;
+      }
+      if (matchId && req.method === "DELETE") {
+        const pid = matchId[1];
+        const idx = providers.findIndex((p) => p.id === pid);
+        if (idx >= 0) providers.splice(idx, 1);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ deleted: true, provider_id: pid }));
+        return;
+      }
+    }
+
+    if (url.startsWith("/admin/obsidian")) {
+      const parsedUrl = new URL(url, `http://127.0.0.1:${MOCK_BACKEND_PORT}`);
+      const listNotes = (q = "") =>
+        Object.entries(notes)
+          .filter(([p, c]) => {
+            const ql = q.toLowerCase();
+            return !ql || p.toLowerCase().includes(ql) || c.toLowerCase().includes(ql);
+          })
+          .map(([p, c]) => ({
+            path: p,
+            size_bytes: Buffer.byteLength(c, "utf8"),
+            updated_at: "2026-11-24T12:00:00Z",
+            preview: c.slice(0, 80).replace(/\n/g, " "),
+          }));
+
+      if (parsedUrl.pathname === "/admin/obsidian" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            obsidian_enabled: true,
+            obsidian_vault_path: "D:/MockVault",
+            obsidian_max_context_chars: 4000,
+            notes: listNotes(parsedUrl.searchParams.get("q") || ""),
+          })
+        );
+        return;
+      }
+      if (parsedUrl.pathname === "/admin/obsidian/note" && req.method === "GET") {
+        const notePath = parsedUrl.searchParams.get("path") || "";
+        if (!(notePath in notes)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "error",
+              error: { type: "not_found_error", message: `Note '${notePath}' not found` },
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ path: notePath, content: notes[notePath] }));
+        return;
+      }
+      if (parsedUrl.pathname === "/admin/obsidian/note" && req.method === "PUT") {
+        const body = await readJsonBody(req);
+        const notePath = String(body.path || "");
+        if (notePath.includes("..")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "error",
+              error: {
+                type: "invalid_request_error",
+                message: "Note path must stay inside the configured Obsidian vault directory.",
+              },
+            })
+          );
+          return;
+        }
+        const content = String(body.content || "");
+        notes[notePath] = content;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            path: notePath,
+            size_bytes: Buffer.byteLength(content, "utf8"),
+            updated_at: "2026-11-24T12:00:00Z",
+          })
+        );
+        return;
+      }
+    }
+
     if (url.startsWith("/admin/config")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -258,6 +488,14 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
     });
 
     try {
+      const loginRes = await page.request.post("/api/auth/login", {
+        data: { password: DASHBOARD_PASSWORD },
+      });
+      expect(loginRes.status()).toBe(200);
+      const setCookie = loginRes.headers()["set-cookie"] || "";
+      expect(setCookie).toContain("webchat_bridge_session=");
+      expect(setCookie.toLowerCase()).not.toContain("; secure");
+
       await page.goto("/login");
       await page.getByLabel("Dashboard Password").fill(DASHBOARD_PASSWORD);
       await page.getByRole("button", { name: "Sign in" }).click();
@@ -273,6 +511,44 @@ test.describe("WebChat Bridge Dashboard Smoke Tests", () => {
       const wasDark = await html.evaluate((el) => el.classList.contains("dark"));
       await toggle.click();
       await expect(html).toHaveClass(wasDark ? /^(?!.*\bdark\b).*$/ : /\bdark\b/);
+
+      // AI Providers tab: create, edit name/base_url, test webchat last_error, delete
+      await page.getByRole("tab", { name: "AI Providers" }).click();
+      await expect(page.getByText("WebChat Bridge (Browser)").first()).toBeVisible();
+      await page.getByRole("button", { name: "Add Provider" }).click();
+      await expect(page.getByText('Added provider "xAI Grok" to failover chain.')).toBeVisible();
+
+      // Edit newly added provider (first in chain ahead of webchat-bridge)
+      await page.getByRole("button", { name: "Edit" }).first().click();
+      await page.getByLabel("Display Name").first().fill("Grok Custom");
+      await page.getByLabel("Base URL").first().fill("https://api.x.ai/v1/custom");
+      await page.getByRole("button", { name: "Save Changes" }).click();
+      await expect(page.getByText("Provider settings updated.")).toBeVisible();
+      await expect(page.getByText("Grok Custom").first()).toBeVisible();
+
+      // Test webchat provider shows last_error
+      await page.getByRole("button", { name: "Test" }).nth(1).click();
+      await expect(page.getByText(/Extension tab missing host permission/)).toBeVisible();
+
+      // Delete custom provider
+      await page.getByRole("button", { name: "Delete Grok Custom" }).click();
+      await expect(page.getByText("Removed provider Grok Custom.")).toBeVisible();
+
+      // Obsidian Brain tab: read, create, save, and error feedback on bad path
+      await page.getByRole("tab", { name: "Obsidian Brain" }).click();
+      await expect(page.getByText("Shared Obsidian Brain Vault")).toBeVisible();
+      await expect(page.locator("textarea")).toHaveValue(/Initial handoff state/);
+
+      await page.getByPlaceholder("New note path (e.g. ApiSpec.md)").fill("../escape.md");
+      await page.getByRole("button", { name: "Add" }).click();
+      await expect(page.getByText(/inside the configured Obsidian vault/i)).toBeVisible();
+
+      await page.getByPlaceholder("New note path (e.g. ApiSpec.md)").fill("Specs/ApiSpec.md");
+      await page.getByRole("button", { name: "Add" }).click();
+      await expect(page.getByText("Created [[Specs/ApiSpec.md]].")).toBeVisible();
+      await page.locator("textarea").fill("# ApiSpec\nUpdated spec note.");
+      await page.getByRole("button", { name: "Save Note" }).click();
+      await expect(page.getByText("Saved [[Specs/ApiSpec.md]].")).toBeVisible();
 
       // Live feed tab
       await page.getByRole("tab", { name: "Live feed" }).click();

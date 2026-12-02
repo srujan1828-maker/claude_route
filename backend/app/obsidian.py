@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.storage.redaction import redact_secrets
+
 _DEFAULT_NOTES: dict[str, str] = {
     "00-Index.md": (
         "---\ntags: [ai-bridge, moc]\n---\n"
@@ -48,6 +50,31 @@ _DEFAULT_NOTES: dict[str, str] = {
 }
 
 _TOKEN_WORD_RE = re.compile(r"[A-Za-z0-9_/-]{3,}")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _sanitize_filename_segment(value: str, max_len: int = 20) -> str:
+    """Sanitize a dynamic label for cross-platform (Windows/POSIX) filenames."""
+    cleaned = _SAFE_FILENAME_RE.sub("-", (value or "").strip()).strip(".-_")
+    if max_len > 0:
+        cleaned = cleaned[:max_len].strip(".-_")
+    if (
+        not cleaned
+        or cleaned.upper() in _WINDOWS_RESERVED_NAMES
+        or cleaned.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        return "provider"
+    return cleaned
 
 
 class ObsidianBrain:
@@ -213,21 +240,26 @@ class ObsidianBrain:
         """Write an Obsidian handoff note when tokens/quota trigger shifting to the next AI."""
         now_iso = datetime.now(UTC).isoformat()
         ts_slug = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        snippet = (last_user_text or "").replace("\n", " ").strip()[:240]
+        safe_from = redact_secrets(from_provider)
+        safe_to = redact_secrets(to_provider)
+        safe_reason = redact_secrets(reason)
+        safe_user = redact_secrets(last_user_text or "")
+        snippet = safe_user.replace("\n", " ").strip()[:240]
+        to_slug = _sanitize_filename_segment(safe_to, max_len=20)
         note_md = (
             f"---\ntags: [handoff, failover]\ncreated: {now_iso}\n"
-            f"from: {from_provider}\nto: {to_provider}\n---\n"
-            f"# Failover Handoff: {from_provider} -> {to_provider}\n\n"
+            f"from: {safe_from}\nto: {safe_to}\n---\n"
+            f"# Failover Handoff: {safe_from} -> {safe_to}\n\n"
             f"- **Time (UTC):** {now_iso}\n"
-            f"- **Reason:** {reason}\n"
+            f"- **Reason:** {safe_reason}\n"
             f"- **Active Request:** {snippet}\n\n"
             f"Continue cleanly from [[Tasks]] and [[Architecture]].\n"
         )
         with self._lock:
             self.write_note("Handoffs/Latest-Handoff.md", note_md)
-            self.write_note(f"Handoffs/{ts_slug}-{to_provider[:20]}.md", note_md)
+            self.write_note(f"Handoffs/{ts_slug}-{to_slug}.md", note_md)
             self._append_session_line(
-                f"- `{now_iso}` **FAILOVER** `{from_provider}` -> `{to_provider}` ({reason})"
+                f"- `{now_iso}` **FAILOVER** `{safe_from}` -> `{safe_to}` ({safe_reason})"
             )
 
     def record_turn_summary(
@@ -243,28 +275,33 @@ class ObsidianBrain:
     ) -> None:
         """Update Latest-Handoff and Session-Log after meaningful agent tool work."""
         now_iso = datetime.now(UTC).isoformat()
+        safe_provider = redact_secrets(provider_name)
+        safe_model = redact_secrets(model)
         tool_summaries: list[str] = []
         for tc in tool_calls[:8]:
-            name = tc.get("name", "tool")
-            inp = tc.get("input") or {}
+            name = redact_secrets(str(tc.get("name", "tool")))
+            raw_inp = tc.get("input")
+            inp = raw_inp if isinstance(raw_inp, dict) else {}
             target = (
                 inp.get("file_path")
                 or inp.get("path")
                 or inp.get("pattern")
                 or inp.get("command", "")
             )
-            short_target = str(target).replace("\n", " ")[:80]
+            short_target = redact_secrets(str(target)).replace("\n", " ")[:80]
             tool_summaries.append(f"`{name}` ({short_target})" if short_target else f"`{name}`")
 
-        user_short = (last_user_text or "").replace("\n", " ").strip()[:200]
-        reply_short = (reply_text or "").replace("\n", " ").strip()[:280]
-        tools_line = ", ".join(tool_summaries) if tool_summaries else "none (direct reply)"
+        user_short = redact_secrets(last_user_text or "").replace("\n", " ").strip()[:200]
+        reply_short = redact_secrets(reply_text or "").replace("\n", " ").strip()[:280]
+        tools_line = redact_secrets(
+            ", ".join(tool_summaries) if tool_summaries else "none (direct reply)"
+        )
 
         handoff_md = (
             f"---\ntags: [handoff, shared-brain]\nupdated: {now_iso}\n"
-            f"provider: {provider_name}\nmodel: {model}\n---\n"
-            f"# Latest Provider State ({provider_name})\n\n"
-            f"- **Last Provider:** `{provider_name}` (`{model}`)\n"
+            f"provider: {safe_provider}\nmodel: {safe_model}\n---\n"
+            f"# Latest Provider State ({safe_provider})\n\n"
+            f"- **Last Provider:** `{safe_provider}` (`{safe_model}`)\n"
             f"- **Updated:** {now_iso}\n"
             f"- **Actions Completed:** {tools_line}\n"
             f"- **Outcome Summary:** {reply_short}\n\n"
@@ -274,7 +311,7 @@ class ObsidianBrain:
             if tool_calls or len(reply_text) >= 40:
                 self.write_note("Handoffs/Latest-Handoff.md", handoff_md)
                 self._append_session_line(
-                    f"- `{now_iso}` **{provider_name}** ({tokens_in} in / {tokens_out} out) "
+                    f"- `{now_iso}` **{safe_provider}** ({tokens_in} in / {tokens_out} out) "
                     f"| tools: {tools_line} | {user_short[:100]}"
                 )
 

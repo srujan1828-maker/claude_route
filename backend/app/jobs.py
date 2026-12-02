@@ -628,10 +628,14 @@ class JobManager:
         )
         obsidian_context = ""
         if self._obsidian_brain is not None and getattr(cfg, "obsidian_enabled", True):
-            obsidian_context = self._obsidian_brain.build_context_snippet(
-                base_built.last_user_text,
-                max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
-            )
+            try:
+                obsidian_context = self._obsidian_brain.build_context_snippet(
+                    base_built.last_user_text,
+                    max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
+                )
+            except Exception as obs_exc:
+                logger.warning("Obsidian context read failed: %s", obs_exc)
+                obsidian_context = ""
         built = (
             build_prompt(
                 job.request,
@@ -689,6 +693,29 @@ class JobManager:
                     has_next = auto_failover and (idx + 1 < len(candidates))
                     try:
                         if prov.kind == "webchat":
+                            desired_site = prov.target_site or cfg.target_site
+                            if desired_site and hasattr(self._driver, "switch_target_site"):
+                                current_site = (
+                                    self._driver.get_state().get("target_site")
+                                    if hasattr(self._driver, "get_state")
+                                    else None
+                                )
+                                should_switch = (
+                                    bool(prov.target_site) and prov.target_site != current_site
+                                ) or (
+                                    not prov.target_site
+                                    and bool(current_site)
+                                    and cfg.target_site != current_site
+                                )
+                                if should_switch:
+                                    try:
+                                        sw = self._driver.switch_target_site(desired_site)
+                                        if inspect.isawaitable(sw):
+                                            await sw
+                                    except ValueError as exc:
+                                        raise BrowserUnavailableError(
+                                            str(exc), bridge_state="error"
+                                        ) from exc
                             if hasattr(self._driver, "get_state"):
                                 dstate = str(
                                     self._driver.get_state().get("bridge_state", "ready")
@@ -781,20 +808,23 @@ class JobManager:
                             self._obsidian_brain is not None
                             and getattr(cfg, "obsidian_enabled", True)
                         ):
-                            self._obsidian_brain.record_failover_handoff(
-                                from_provider=prov.name,
-                                to_provider=next_prov.name,
-                                reason=reason,
-                                last_user_text=built.last_user_text,
-                            )
-                            obsidian_context = self._obsidian_brain.build_context_snippet(
-                                built.last_user_text,
-                                max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
-                            )
-                            await self._emit_event(
-                                "obsidian_updated",
-                                {"path": "Handoffs/Latest-Handoff.md"},
-                            )
+                            try:
+                                self._obsidian_brain.record_failover_handoff(
+                                    from_provider=prov.name,
+                                    to_provider=next_prov.name,
+                                    reason=reason,
+                                    last_user_text=built.last_user_text,
+                                )
+                                obsidian_context = self._obsidian_brain.build_context_snippet(
+                                    built.last_user_text,
+                                    max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
+                                )
+                                await self._emit_event(
+                                    "obsidian_updated",
+                                    {"path": "Handoffs/Latest-Handoff.md"},
+                                )
+                            except Exception as obs_exc:
+                                logger.warning("Obsidian failover handoff failed: %s", obs_exc)
                         await self._emit_event(
                             "provider_switched",
                             {
@@ -815,15 +845,22 @@ class JobManager:
                 and getattr(cfg, "obsidian_enabled", True)
                 and (tool_calls or len(raw_reply) >= 40)
             ):
-                self._obsidian_brain.record_turn_summary(
-                    provider_name=used_provider_name or "WebChat",
-                    model=used_provider_model,
-                    last_user_text=built.last_user_text,
-                    tool_calls=tool_calls,
-                    reply_text=raw_reply,
-                    tokens_in=in_tokens,
-                    tokens_out=out_tokens,
-                )
+                try:
+                    self._obsidian_brain.record_turn_summary(
+                        provider_name=used_provider_name or "WebChat",
+                        model=used_provider_model,
+                        last_user_text=built.last_user_text,
+                        tool_calls=tool_calls,
+                        reply_text=raw_reply,
+                        tokens_in=in_tokens,
+                        tokens_out=out_tokens,
+                    )
+                    await self._emit_event(
+                        "obsidian_updated",
+                        {"path": "Handoffs/Latest-Handoff.md"},
+                    )
+                except Exception as obs_exc:
+                    logger.warning("Obsidian turn summary write failed: %s", obs_exc)
 
             latency_ms = int((time.monotonic() - started_mono) * 1000)
             tokens_est = {"input": in_tokens, "output": out_tokens}
@@ -883,17 +920,18 @@ class JobManager:
             latency_ms = int((time.monotonic() - started_mono) * 1000)
             if exc.bridge_state in _AUTO_PAUSE_STATES:
                 self.pause(reason=exc.bridge_state)
+            safe_err = redact_secrets(str(exc))
             await self._finalize_log(
                 job,
                 status="failed",
                 latency_ms=latency_ms,
-                error=str(exc),
+                error=safe_err,
             )
             await self._emit_event(
                 "job_failed",
                 {
                     "job_id": job.job_id,
-                    "error": redact_secrets(str(exc)),
+                    "error": safe_err,
                     "bridge_state": exc.bridge_state,
                 },
             )
@@ -902,15 +940,16 @@ class JobManager:
 
         except Exception as exc:
             latency_ms = int((time.monotonic() - started_mono) * 1000)
+            safe_err = redact_secrets(str(exc))
             await self._finalize_log(
                 job,
                 status="failed",
                 latency_ms=latency_ms,
-                error=str(exc),
+                error=safe_err,
             )
             await self._emit_event(
                 "job_failed",
-                {"job_id": job.job_id, "error": redact_secrets(str(exc))},
+                {"job_id": job.job_id, "error": safe_err},
             )
             if not job.future.done():
                 job.future.set_exception(exc)

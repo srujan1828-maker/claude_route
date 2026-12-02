@@ -173,7 +173,7 @@ class ProviderCreateRequest(BaseModel):
     model: str = ""
     api_key: str = ""
     enabled: bool = True
-    priority: int = Field(default=10, ge=0, le=10000)
+    priority: int | None = Field(default=None, ge=0, le=10000)
     token_limit: int = Field(default=0, ge=0)
     target_site: str | None = None
 

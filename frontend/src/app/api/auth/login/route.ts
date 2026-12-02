@@ -129,6 +129,6 @@ export async function POST(request: NextRequest) {
   failedLogins.delete(ip);
   const token = await createSessionToken();
   const response = NextResponse.json({ authenticated: true }, { status: 200 });
-  response.cookies.set(buildSessionCookieConfig(token));
+  response.cookies.set(buildSessionCookieConfig(token, undefined, request));
   return response;
 }

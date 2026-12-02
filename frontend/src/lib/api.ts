@@ -326,6 +326,7 @@ export async function testProvider(id: string): Promise<{
   reply?: string;
   bridge_state?: string;
   error?: string;
+  last_error?: string | null;
 }> {
   return bridgeFetch(`providers/${encodeURIComponent(id)}/test`, {
     method: "POST",

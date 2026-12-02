@@ -27,6 +27,18 @@ class BrowserUnavailableError(RuntimeError):
     pass
 
 
+class ProviderQuotaError(RuntimeError):
+    pass
+
+
+class ProviderAuthError(RuntimeError):
+    pass
+
+
+class ProviderTransientError(RuntimeError):
+    pass
+
+
 @dataclass
 class FakeJobResult:
     job_id: str
@@ -290,6 +302,24 @@ async def test_post_messages_streaming_text_and_tool_use_sse() -> None:
         (BridgePausedError("Paused for captcha"), 529, "overloaded_error", None),
         (QueueOverloadedError("Queue full"), 529, "overloaded_error", None),
         (BrowserUnavailableError("Selector missing"), 503, "overloaded_error", None),
+        (
+            ProviderQuotaError("Quota exceeded xai-secretkey1234567890"),
+            429,
+            "rate_limit_error",
+            "xai-secretkey1234567890",
+        ),
+        (
+            ProviderAuthError("Unauthorized sk-ant-secretkey1234567890"),
+            502,
+            "api_error",
+            "sk-ant-secretkey1234567890",
+        ),
+        (
+            ProviderTransientError("Upstream 503 gsk_secretkey1234567890"),
+            503,
+            "overloaded_error",
+            "gsk_secretkey1234567890",
+        ),
         (TimeoutError("Timed out"), 504, "api_error", None),
         (RuntimeError("secret-db-password-leak"), 500, "api_error", "secret-db-password-leak"),
     ],

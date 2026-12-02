@@ -10,7 +10,11 @@ from uuid import uuid4
 
 import httpx
 
-from app.bridge.prompt_builder import _flatten_system, _flatten_tool_result_content
+from app.bridge.prompt_builder import (
+    _flatten_message_content,
+    _flatten_system,
+    _flatten_tool_result_content,
+)
 from app.bridge.tool_protocol import parse_reply
 from app.models import MessagesRequest
 from app.providers.store import ProviderRecord
@@ -97,12 +101,13 @@ def _raise_for_provider_http_error(
     provider: ProviderRecord,
     resp: httpx.Response,
 ) -> None:
+    pname = redact_secrets(provider.name)
     msg = redact_secrets(_extract_error_message(resp.text))
     status = resp.status_code
 
     if status == 402:
         raise ProviderQuotaError(
-            f"{provider.name} billing/credits exhausted (402): {msg}",
+            redact_secrets(f"{pname} billing/credits exhausted (402): {msg}"),
             is_permanent=True,
             retry_after_s=3600.0,
         )
@@ -111,18 +116,40 @@ def _raise_for_provider_http_error(
         is_perm = bool(_PERMANENT_QUOTA_PATTERNS.search(msg))
         retry_s = _parse_retry_after(resp.headers)
         raise ProviderQuotaError(
-            f"{provider.name} quota/rate limit ({status}): {msg}",
+            redact_secrets(f"{pname} quota/rate limit ({status}): {msg}"),
             is_permanent=is_perm,
             retry_after_s=retry_s,
         )
 
     if status in (401, 403):
-        raise ProviderAuthError(f"{provider.name} authentication failed ({status}): {msg}")
+        raise ProviderAuthError(
+            redact_secrets(f"{pname} authentication failed ({status}): {msg}")
+        )
 
     if status >= 500:
-        raise ProviderTransientError(f"{provider.name} upstream error ({status}): {msg}")
+        raise ProviderTransientError(
+            redact_secrets(f"{pname} upstream error ({status}): {msg}")
+        )
 
-    raise ProviderTransientError(f"{provider.name} request rejected ({status}): {msg}")
+    raise ProviderTransientError(
+        redact_secrets(f"{pname} request rejected ({status}): {msg}")
+    )
+
+
+def _parse_json_response(provider: ProviderRecord, resp: httpx.Response) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ProviderTransientError(
+            redact_secrets(
+                f"{provider.name} returned invalid JSON ({resp.status_code}): {resp.text[:200]}"
+            )
+        ) from exc
+    if not isinstance(data, dict):
+        raise ProviderTransientError(
+            redact_secrets(f"{provider.name} returned unexpected JSON payload type.")
+        )
+    return data
 
 
 def _build_system_with_obsidian(
@@ -259,10 +286,12 @@ async def _call_openai_compatible(
     try:
         resp = await http.post(url, headers=headers, json=payload)
     except httpx.TimeoutException as exc:
-        raise ProviderTransientError(f"{provider.name} timed out after {timeout_s}s.") from exc
+        raise ProviderTransientError(
+            redact_secrets(f"{provider.name} timed out after {timeout_s}s.")
+        ) from exc
     except httpx.HTTPError as exc:
         raise ProviderTransientError(
-            f"{provider.name} connection error: {redact_secrets(str(exc))}"
+            redact_secrets(f"{provider.name} connection error: {exc}")
         ) from exc
     finally:
         if owns_client:
@@ -271,10 +300,10 @@ async def _call_openai_compatible(
     if resp.status_code >= 400:
         _raise_for_provider_http_error(provider, resp)
 
-    data = resp.json()
+    data = _parse_json_response(provider, resp)
     choices = data.get("choices") or []
     if not choices:
-        raise ProviderTransientError(f"{provider.name} returned empty choices.")
+        raise ProviderTransientError(redact_secrets(f"{provider.name} returned empty choices."))
 
     msg_obj = choices[0].get("message") or {}
     raw_content = msg_obj.get("content") or ""
@@ -464,10 +493,12 @@ async def _call_gemini_api(
     try:
         resp = await http.post(url, headers=headers, json=payload)
     except httpx.TimeoutException as exc:
-        raise ProviderTransientError(f"{provider.name} timed out after {timeout_s}s.") from exc
+        raise ProviderTransientError(
+            redact_secrets(f"{provider.name} timed out after {timeout_s}s.")
+        ) from exc
     except httpx.HTTPError as exc:
         raise ProviderTransientError(
-            f"{provider.name} connection error: {redact_secrets(str(exc))}"
+            redact_secrets(f"{provider.name} connection error: {exc}")
         ) from exc
     finally:
         if owns_client:
@@ -476,10 +507,10 @@ async def _call_gemini_api(
     if resp.status_code >= 400:
         _raise_for_provider_http_error(provider, resp)
 
-    data = resp.json()
+    data = _parse_json_response(provider, resp)
     candidates = data.get("candidates") or []
     if not candidates:
-        raise ProviderTransientError(f"{provider.name} returned no candidates.")
+        raise ProviderTransientError(redact_secrets(f"{provider.name} returned no candidates."))
 
     cand_parts = (candidates[0].get("content") or {}).get("parts") or []
     content_blocks: list[dict[str, Any]] = []
@@ -525,12 +556,79 @@ async def _call_gemini_api(
     )
 
 
+def _as_anthropic_blocks(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    return list(content)
+
+
+def _merge_anthropic_content(
+    left: str | list[dict[str, Any]],
+    right: str | list[dict[str, Any]],
+) -> str | list[dict[str, Any]]:
+    if isinstance(left, str) and isinstance(right, str):
+        if not left:
+            return right
+        if not right:
+            return left
+        return f"{left}\n\n{right}"
+    return [*_as_anthropic_blocks(left), *_as_anthropic_blocks(right)]
+
+
+def _to_anthropic_messages(
+    request: MessagesRequest,
+    base_system: str,
+    max_tool_result_chars: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Fold system/developer roles for Anthropic /v1/messages compatibility."""
+    msgs = list(request.messages)
+    sys_parts: list[str] = [base_system] if base_system.strip() else []
+
+    has_dialog = any(m.role in {"user", "assistant"} for m in msgs)
+    idx = 0
+    if has_dialog:
+        while idx < len(msgs) and msgs[idx].role in {"system", "developer"}:
+            flat = _flatten_message_content(msgs[idx].content, max_tool_result_chars).strip()
+            if flat:
+                sys_parts.append(flat)
+            idx += 1
+
+    converted: list[dict[str, Any]] = []
+    for msg in msgs[idx:]:
+        if msg.role in {"system", "developer"}:
+            flat = _flatten_message_content(msg.content, max_tool_result_chars).strip()
+            label = "Developer" if msg.role == "developer" else "System"
+            content: str | list[dict[str, Any]] = (
+                f"[{label}]\n{flat}" if flat else f"[{label}]"
+            )
+            role = "user"
+        else:
+            role = msg.role
+            content = msg.model_dump()["content"]
+
+        if converted and converted[-1]["role"] == role:
+            converted[-1]["content"] = _merge_anthropic_content(
+                converted[-1]["content"], content
+            )
+        else:
+            converted.append({"role": role, "content": content})
+
+    if not converted:
+        fallback_text = sys_parts.pop() if sys_parts else "Continue."
+        converted.append({"role": "user", "content": fallback_text or "Continue."})
+    elif converted[0]["role"] != "user":
+        converted.insert(0, {"role": "user", "content": "[Context]"})
+
+    return "\n\n".join(sys_parts).strip(), converted
+
+
 async def _call_anthropic_api(
     provider: ProviderRecord,
     request: MessagesRequest,
     obsidian_context: str,
     *,
     timeout_s: float,
+    max_tool_result_chars: int = 12000,
     client: httpx.AsyncClient | None = None,
 ) -> ProviderCallResult:
     base = (provider.base_url or "https://api.anthropic.com").rstrip("/")
@@ -542,11 +640,14 @@ async def _call_anthropic_api(
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
-    sys_text = _build_system_with_obsidian(request, obsidian_context)
+    raw_sys_text = _build_system_with_obsidian(request, obsidian_context)
+    sys_text, anthropic_messages = _to_anthropic_messages(
+        request, raw_sys_text, max_tool_result_chars
+    )
     payload: dict[str, Any] = {
         "model": provider.model,
         "max_tokens": int(request.max_tokens),
-        "messages": [m.model_dump() for m in request.messages],
+        "messages": anthropic_messages,
     }
     if sys_text:
         payload["system"] = sys_text
@@ -560,10 +661,12 @@ async def _call_anthropic_api(
     try:
         resp = await http.post(url, headers=headers, json=payload)
     except httpx.TimeoutException as exc:
-        raise ProviderTransientError(f"{provider.name} timed out after {timeout_s}s.") from exc
+        raise ProviderTransientError(
+            redact_secrets(f"{provider.name} timed out after {timeout_s}s.")
+        ) from exc
     except httpx.HTTPError as exc:
         raise ProviderTransientError(
-            f"{provider.name} connection error: {redact_secrets(str(exc))}"
+            redact_secrets(f"{provider.name} connection error: {exc}")
         ) from exc
     finally:
         if owns_client:
@@ -572,7 +675,7 @@ async def _call_anthropic_api(
     if resp.status_code >= 400:
         _raise_for_provider_http_error(provider, resp)
 
-    data = resp.json()
+    data = _parse_json_response(provider, resp)
     raw_blocks = data.get("content") or []
     content_blocks: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -625,6 +728,7 @@ async def execute_api_provider(
             request,
             obsidian_context,
             timeout_s=timeout_s,
+            max_tool_result_chars=max_tool_result_chars,
             client=client,
         )
     return await _call_openai_compatible(
@@ -643,7 +747,7 @@ async def test_provider_connection(provider: ProviderRecord) -> dict[str, Any]:
 
     probe = MessagesRequest(
         model=provider.model or "web-bridge",
-        max_tokens=32,
+        max_tokens=256,
         messages=[MessageInput(role="user", content="Reply with OK.")],
     )
     res = await execute_api_provider(provider, probe, timeout_s=20.0)

@@ -16,6 +16,13 @@ from app.bridge.prompt_builder import build_prompt
 from app.models import CountTokensRequest, MessagesRequest
 
 try:
+    from app.storage.redaction import redact_secrets
+except ImportError:  # pragma: no cover
+
+    def redact_secrets(text: str | None) -> str:
+        return text or ""
+
+try:
     from app.auth import anthropic_error, require_agent_key
 except ImportError:  # pragma: no cover - fallback when auth.py is not yet present
 
@@ -71,11 +78,23 @@ def _map_execution_error(exc: Exception) -> JSONResponse:
     exc_name = type(exc).__name__
 
     if exc_name in {"BridgePausedError", "QueueOverloadedError"}:
-        msg = str(exc) or "WebChat Bridge is currently paused or overloaded."
+        msg = redact_secrets(str(exc)) or "WebChat Bridge is currently paused or overloaded."
         return anthropic_error(529, "overloaded_error", msg)
 
     if exc_name == "BrowserUnavailableError":
-        msg = str(exc) or "WebChat browser session is unavailable."
+        msg = redact_secrets(str(exc)) or "WebChat browser session is unavailable."
+        return anthropic_error(503, "overloaded_error", msg)
+
+    if exc_name == "ProviderQuotaError":
+        msg = redact_secrets(str(exc)) or "AI provider quota or rate limit exceeded."
+        return anthropic_error(429, "rate_limit_error", msg)
+
+    if exc_name == "ProviderAuthError":
+        msg = redact_secrets(str(exc)) or "Upstream AI provider authentication failed."
+        return anthropic_error(502, "api_error", msg)
+
+    if exc_name == "ProviderTransientError":
+        msg = redact_secrets(str(exc)) or "Upstream AI provider temporarily unavailable."
         return anthropic_error(503, "overloaded_error", msg)
 
     if isinstance(exc, TimeoutError) or exc_name == "TimeoutError":

@@ -148,7 +148,7 @@ class ProviderRecord:
             return "exhausted"
         if self.cooldown_until_epoch is not None and self.cooldown_until_epoch > now:
             return "cooldown"
-        if self.last_error and self.cooldown_until_epoch is None and not self.enabled:
+        if self.last_error and self.cooldown_until_epoch is None:
             return "error"
         return "ready"
 
@@ -241,7 +241,7 @@ class ProviderManager:
                     model="web-bridge",
                     api_key="",
                     enabled=True,
-                    priority=100,
+                    priority=1000,
                     token_limit=0,
                 )
                 self._providers[default_rec.id] = default_rec
@@ -302,8 +302,25 @@ class ProviderManager:
         model = req.model.strip() or str(preset_meta["default_model"])
 
         with self._lock:
-            max_prio = max((p.priority for p in self._providers.values()), default=-10)
-            priority = req.priority if req.priority != 10 or not self._providers else max_prio + 10
+            if req.priority is not None:
+                priority = req.priority
+            elif kind == "webchat":
+                max_prio = max((p.priority for p in self._providers.values()), default=990)
+                priority = max(1000, max_prio + 10)
+            else:
+                api_prios = [
+                    p.priority for p in self._providers.values() if p.kind != "webchat"
+                ]
+                priority = (max(api_prios) + 10) if api_prios else 10
+                webchat_recs = sorted(
+                    (p for p in self._providers.values() if p.kind == "webchat"),
+                    key=lambda p: (p.priority, p.name.lower()),
+                )
+                if webchat_recs and any(p.priority <= priority for p in webchat_recs):
+                    shift_base = max(1000, priority + 100)
+                    for idx, wrec in enumerate(webchat_recs):
+                        if wrec.priority <= priority or wrec.priority < shift_base + idx * 10:
+                            wrec.priority = shift_base + idx * 10
             pid = f"prov_{uuid4().hex[:8]}"
             rec = ProviderRecord(
                 id=pid,

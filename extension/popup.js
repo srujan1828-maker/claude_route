@@ -20,6 +20,7 @@ function renderState(status) {
   const lines = [
     `Extension: v${status.extVersion || "?"} | Site: ${status.targetSite || "-"}`,
     `Tab state: ${status.bridgeState || "unknown"}`,
+    `Chat mode: ${status.singleChat !== false ? "Reuse one chat (overrides new_chat)" : "Follow backend conversation_mode"}`,
   ];
   if (status.currentUrl) lines.push(`URL: ${status.currentUrl}`);
   if (status.lastError) lines.push(`Note: ${status.lastError}`);
@@ -60,7 +61,12 @@ openTabBtn.addEventListener("click", () => {
       type: "popup_open_tab",
       targetSite: targetSiteEl.value,
     },
-    () => {
+    (res) => {
+      if (res?.status) {
+        renderState(res.status);
+      } else if (res && res.ok === false && res.error) {
+        statusMetaEl.textContent = `Note: ${res.error}`;
+      }
       setTimeout(refresh, 800);
     }
   );

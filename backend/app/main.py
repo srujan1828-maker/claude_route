@@ -165,7 +165,7 @@ def _is_cors_scoped_path(path: str) -> bool:
 class ScopedCORSMiddleware:
     """Pure ASGI CORS middleware applied strictly to /admin/*, /healthz, and /readyz."""
 
-    _ALLOWED_METHODS = "GET, POST, PUT, OPTIONS"
+    _ALLOWED_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
     _ALLOWED_HEADERS = "x-api-key, authorization, content-type"
 
     def __init__(self, app: ASGIApp, allowed_origin: str) -> None:

@@ -412,7 +412,18 @@ async def test_provider(request: Request, provider_id: str) -> dict[str, Any]:
     if prov.kind == "webchat":
         driver = _get_state(request, "driver")
         state = str(await _maybe_await(driver.check_health()))
-        return {"ok": state == "ready", "provider_id": prov.id, "bridge_state": state}
+        driver_state = driver.get_state() if hasattr(driver, "get_state") else {}
+        raw_err = driver_state.get("last_error") if isinstance(driver_state, dict) else None
+        safe_err = redact_secrets(str(raw_err)) if raw_err else None
+        resp: dict[str, Any] = {
+            "ok": state == "ready",
+            "provider_id": prov.id,
+            "bridge_state": state,
+            "last_error": safe_err,
+        }
+        if safe_err:
+            resp["error"] = safe_err
+        return resp
     try:
         return await test_provider_connection(prov)
     except Exception as exc:

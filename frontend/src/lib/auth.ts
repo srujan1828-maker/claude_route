@@ -62,13 +62,47 @@ export async function isAuthenticated(): Promise<boolean> {
   }
 }
 
-export function buildSessionCookieConfig(value: string, maxAge = SESSION_MAX_AGE_SECONDS) {
+export interface CookieRequestContext {
+  headers?: { get(name: string): string | null };
+  nextUrl?: { protocol?: string };
+  url?: string;
+}
+
+export function shouldUseSecureCookie(request?: CookieRequestContext): boolean {
+  const envFlag = (process.env.COOKIE_SECURE || "").trim().toLowerCase();
+  if (envFlag === "true" || envFlag === "1") return true;
+  if (envFlag === "false" || envFlag === "0") return false;
+
+  if (request) {
+    if (process.env.TRUST_PROXY === "true") {
+      const forwardedProto = request.headers
+        ?.get("x-forwarded-proto")
+        ?.split(",")[0]
+        ?.trim()
+        .toLowerCase();
+      if (forwardedProto === "https") return true;
+      if (forwardedProto === "http") return false;
+    }
+    if (request.nextUrl?.protocol === "https:") return true;
+    if (request.nextUrl?.protocol === "http:") return false;
+    if (request.url?.startsWith("https://")) return true;
+    if (request.url?.startsWith("http://")) return false;
+  }
+
+  return false;
+}
+
+export function buildSessionCookieConfig(
+  value: string,
+  maxAge = SESSION_MAX_AGE_SECONDS,
+  request?: CookieRequestContext
+) {
   return {
     name: SESSION_COOKIE_NAME,
     value,
     httpOnly: true,
     sameSite: "lax" as const,
-    secure: process.env.NODE_ENV === "production",
+    secure: shouldUseSecureCookie(request),
     path: "/",
     maxAge,
   };

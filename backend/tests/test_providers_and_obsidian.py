@@ -431,3 +431,396 @@ def test_admin_providers_and_obsidian_endpoints(tmp_path: Path) -> None:
 
         bad = client.get("/admin/obsidian/note?path=../escape.md", headers=headers)
         assert bad.status_code == 400
+
+
+def test_new_providers_sort_ahead_of_webchat_and_honor_explicit_priority_10(
+    tmp_path: Path,
+) -> None:
+    pm = ProviderManager(tmp_path, seed_default_webchat=True)
+    webchat = pm.get("webchat-bridge")
+    assert webchat is not None
+    assert webchat.priority == 1000
+
+    p1 = pm.create(
+        ProviderCreateRequest(
+            name="Grok Default Priority",
+            preset="grok",
+            kind="openai_compatible",
+            api_key="xai-key1234567890abcd",
+        )
+    )
+    p2 = pm.create(
+        ProviderCreateRequest(
+            name="Gemini Default Priority",
+            preset="gemini",
+            kind="gemini",
+            api_key="AIzaSyKey1234567890abcdefg",
+        )
+    )
+    p3 = pm.create(
+        ProviderCreateRequest(
+            name="OpenAI Explicit 10",
+            preset="openai",
+            kind="openai_compatible",
+            api_key="sk-key1234567890abcdef",
+            priority=10,
+        )
+    )
+    assert p1.priority < webchat.priority
+    assert p2.priority > p1.priority
+    assert p2.priority < webchat.priority
+    assert p3.priority == 10
+
+    ordered_ids = [c.id for c in pm.get_ordered_candidates()]
+    assert ordered_ids[-1] == "webchat-bridge"
+    assert set(ordered_ids[:-1]) == {p1.id, p2.id, p3.id}
+
+    # Legacy providers.json with webchat-bridge priority=100 still puts API providers first
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "providers.json").write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "webchat-bridge",
+                        "name": "WebChat Bridge (Browser)",
+                        "preset": "webchat",
+                        "kind": "webchat",
+                        "base_url": "",
+                        "model": "web-bridge",
+                        "enabled": True,
+                        "priority": 100,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pm_legacy = ProviderManager(legacy_dir, seed_default_webchat=True)
+    lp1 = pm_legacy.create(ProviderCreateRequest(name="First API", preset="grok"))
+    assert lp1.priority < 100
+    assert [c.id for c in pm_legacy.get_ordered_candidates()] == [lp1.id, "webchat-bridge"]
+
+    # Adding 15+ providers on legacy priority=100 never saturates behind webchat-bridge
+    for idx in range(16):
+        pm_legacy.create(ProviderCreateRequest(name=f"API {idx}", preset="grok"))
+    legacy_ids = [c.id for c in pm_legacy.get_ordered_candidates()]
+    assert legacy_ids[-1] == "webchat-bridge"
+
+    # Even if webchat-bridge was reordered to priority=0, new API provider sorts ahead of it
+    pm_zero = ProviderManager(tmp_path / "zero", seed_default_webchat=True)
+    pm_zero.reorder(["webchat-bridge"])
+    assert pm_zero.get("webchat-bridge").priority == 0  # type: ignore[union-attr]
+    z_api = pm_zero.create(ProviderCreateRequest(name="xAI Grok", preset="grok"))
+    zero_ids = [c.id for c in pm_zero.get_ordered_candidates()]
+    assert zero_ids == [z_api.id, "webchat-bridge"]
+
+    # Verify computed_status returns "error" when enabled + last_error + no cooldown
+    from app.providers.store import ProviderRecord
+
+    err_rec = ProviderRecord(
+        id="p_err",
+        name="Err",
+        preset="custom",
+        kind="openai_compatible",
+        base_url="",
+        model="m",
+        enabled=True,
+        last_error="Broken",
+        cooldown_until_epoch=None,
+    )
+    assert err_rec.computed_status() == "error"
+
+
+def test_obsidian_sanitizes_windows_filename_and_redacts_secrets(tmp_path: Path) -> None:
+    brain = ObsidianBrain(tmp_path / "vault")
+    brain.record_failover_handoff(
+        from_provider="Provider: xai-secretfromkey123456",
+        to_provider='OpenAI: GPT-4o / test?*<>|"',
+        reason="401 unauthorized xai-secretreason123456 sk-ant-secretkey123456",
+        last_user_text="Run with gsk_secretuserkey123456",
+    )
+    handoff_files = [
+        p.name
+        for p in (tmp_path / "vault" / "Handoffs").glob("*.md")
+        if p.name != "Latest-Handoff.md"
+    ]
+    assert len(handoff_files) == 1
+    assert not any(ch in handoff_files[0] for ch in ':/\\?*<>|"')
+
+    latest = brain.read_note("Handoffs/Latest-Handoff.md") or ""
+    session = brain.read_note("Session-Log.md") or ""
+    for text in (latest, session):
+        assert "secretfromkey" not in text
+        assert "secretreason" not in text
+        assert "secretkey123456" not in text
+        assert "secretuserkey" not in text
+
+    brain.record_turn_summary(
+        provider_name="Grok",
+        model="grok-3-mini-xai-secretmodel123456",
+        last_user_text="Use sk-or-v1-secretuser99999999",
+        tool_calls=[
+            {"name": "Bash", "input": {"command": "export API_KEY=sk-secretcmd99999999"}},
+            {"name": "Weird", "input": "non-dict-input"},
+        ],
+        reply_text="Done using AIzaSySecretReply1234567890abcdef " * 2,
+        tokens_in=10,
+        tokens_out=20,
+    )
+    latest_after = brain.read_note("Handoffs/Latest-Handoff.md") or ""
+    session_after = brain.read_note("Session-Log.md") or ""
+    for text in (latest_after, session_after):
+        assert "secretuser99999999" not in text
+        assert "secretcmd99999999" not in text
+        assert "SecretReply1234567890" not in text
+    assert "secretmodel123456" not in latest_after
+
+    from app.obsidian import _sanitize_filename_segment
+
+    assert _sanitize_filename_segment("CON.txt") == "provider"
+    assert _sanitize_filename_segment("NUL") == "provider"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_client_folds_system_developer_roles_and_probe_max_tokens(
+    tmp_path: Path,
+) -> None:
+    from app.providers.clients import test_provider_connection
+
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    anth = pm.create(
+        ProviderCreateRequest(
+            name="Anthropic",
+            preset="anthropic",
+            kind="anthropic",
+            base_url="https://api.anthropic.com",
+            model="claude-sonnet-4-20250514",
+            api_key="sk-ant-testkey1234567890",
+        )
+    )
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 3},
+            },
+        )
+
+    req = MessagesRequest(
+        system="Top system rule.",
+        messages=[
+            MessageInput(role="system", content="Leading system rule."),
+            MessageInput(role="developer", content="Leading developer rule."),
+            MessageInput(role="user", content="Hello"),
+            MessageInput(role="assistant", content="Hi there"),
+            MessageInput(role="developer", content="Mid developer instruction."),
+            MessageInput(role="user", content=[{"type": "text", "text": "Continue"}]),
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await execute_api_provider(
+            pm.get(anth.id),  # type: ignore[arg-type]
+            req,
+            obsidian_context="## Shared Obsidian Brain Context\n[[Tasks.md]]",
+            client=client,
+        )
+    assert res.reply_text == "OK"
+    sent = captured_payloads[0]
+    assert "Top system rule." in sent["system"]
+    assert "Leading system rule." in sent["system"]
+    assert "Leading developer rule." in sent["system"]
+    assert all(m["role"] in {"user", "assistant"} for m in sent["messages"])
+    # Mid-turn developer role merged cleanly into following user message
+    assert len(sent["messages"]) == 3
+    assert [m["role"] for m in sent["messages"]] == ["user", "assistant", "user"]
+    assert isinstance(sent["messages"][2]["content"], list)
+    assert "Mid developer instruction." in sent["messages"][2]["content"][0]["text"]
+
+    # Verify test_provider_connection uses max_tokens=256
+    orig_exec = execute_api_provider
+
+    async def _spy_exec(prov: Any, r: MessagesRequest, **kwargs: Any) -> Any:
+        assert r.max_tokens == 256
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            return await orig_exec(prov, r, client=client, **kwargs)
+
+    import app.providers.clients as clients_mod
+
+    old = clients_mod.execute_api_provider
+    clients_mod.execute_api_provider = _spy_exec
+    try:
+        probe_res = await test_provider_connection(pm.get(anth.id))  # type: ignore[arg-type]
+        assert probe_res["ok"] is True
+    finally:
+        clients_mod.execute_api_provider = old
+
+    # Verify leading system+assistant and system-only requests produce valid user-first messages
+    from app.providers.clients import _to_anthropic_messages
+
+    _, lead_asst = _to_anthropic_messages(
+        MessagesRequest(
+            messages=[
+                MessageInput(role="system", content="Rule"),
+                MessageInput(role="assistant", content="Ready"),
+                MessageInput(role="user", content="Go"),
+            ]
+        ),
+        "",
+        12000,
+    )
+    assert lead_asst[0]["role"] == "user"
+
+    _, empty_sys = _to_anthropic_messages(
+        MessagesRequest(messages=[MessageInput(role="system", content="")]),
+        "",
+        12000,
+    )
+    assert empty_sys == [{"role": "user", "content": "[System]"}]
+
+
+@pytest.mark.asyncio
+async def test_job_manager_failover_survives_obsidian_failure_and_honors_webchat_target_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    p1 = pm.create(
+        ProviderCreateRequest(
+            name="Grok Primary",
+            preset="grok",
+            kind="openai_compatible",
+            api_key="xai-primarykey1234567890",
+            priority=1,
+        )
+    )
+    pm.create(
+        ProviderCreateRequest(
+            name="WebChat Fallback",
+            preset="webchat",
+            kind="webchat",
+            priority=2,
+            target_site="chatgpt",
+        )
+    )
+
+    class BrokenBrain:
+        def build_context_snippet(self, *args: Any, **kwargs: Any) -> str:
+            raise OSError("Simulated Obsidian read failure")
+
+        def record_failover_handoff(self, *args: Any, **kwargs: Any) -> None:
+            raise OSError("Simulated Obsidian handoff failure")
+
+        def record_turn_summary(self, *args: Any, **kwargs: Any) -> None:
+            raise OSError("Simulated Obsidian summary failure")
+
+    async def fake_execute(prov: Any, req: MessagesRequest, **kwargs: Any) -> Any:
+        assert prov.id == p1.id
+        raise ProviderQuotaError("Quota exceeded", is_permanent=True)
+
+    monkeypatch.setattr("app.jobs.execute_api_provider", fake_execute)
+
+    class SiteAwareDriver:
+        def __init__(self) -> None:
+            self.target_site = "gemini"
+            self.switched_to: list[str] = []
+
+        def get_state(self) -> dict[str, Any]:
+            return {
+                "bridge_state": "ready",
+                "browser_alive": True,
+                "target_site": self.target_site,
+            }
+
+        async def switch_target_site(self, target_site: str) -> dict[str, Any]:
+            self.switched_to.append(target_site)
+            self.target_site = target_site
+            return self.get_state()
+
+        async def send_prompt(self, prompt: str, **kwargs: Any) -> str:
+            return "Webchat fallback reply succeeded cleanly despite Obsidian error."
+
+    class DummyLogStore:
+        async def append(self, rec: Any) -> None:
+            pass
+
+    driver = SiteAwareDriver()
+    mgr = JobManager(
+        driver,
+        DummyLogStore(),
+        RuntimeConfig(auto_failover=True, obsidian_enabled=True, target_site="gemini"),
+        provider_manager=pm,
+        obsidian_brain=BrokenBrain(),
+    )
+    await mgr.start()
+    try:
+        res = await mgr.submit_and_wait(
+            MessagesRequest(messages=[MessageInput(role="user", content="Hello")]),
+            "ip_hash",
+        )
+        assert "Webchat fallback reply succeeded" in res.reply_text
+        assert driver.switched_to == ["chatgpt"]
+
+        # Request on webchat provider without target_site restores cfg.target_site ("gemini")
+        pm.delete(p1.id)
+        pm.create(
+            ProviderCreateRequest(
+                name="Default WebChat",
+                preset="webchat",
+                kind="webchat",
+                priority=1,
+                target_site=None,
+            )
+        )
+        res2 = await mgr.submit_and_wait(
+            MessagesRequest(messages=[MessageInput(role="user", content="Next turn")]),
+            "ip_hash",
+        )
+        assert "Webchat fallback reply succeeded" in res2.reply_text
+        assert driver.switched_to == ["chatgpt", "gemini"]
+    finally:
+        await mgr.stop()
+
+
+def test_admin_webchat_test_includes_last_error_and_cors_allows_delete(tmp_path: Path) -> None:
+    admin_key = "test-admin-key-secret-123456"
+    agent_key = "test-agent-key-secret-654321"
+    settings = Settings(
+        DATA_DIR=tmp_path,
+        AGENT_API_KEY=agent_key,
+        ADMIN_API_KEY=admin_key,
+        DRIVER_MODE="extension",
+        TARGET_SITE="gemini",
+        FRONTEND_ORIGIN="http://localhost:3000",
+        RATE_LIMIT_AGENT="120/minute",
+        RATE_LIMIT_ADMIN="120/minute",
+    )
+    app = create_app(settings)
+    headers = {"x-api-key": admin_key}
+    with TestClient(app) as client:
+        # Without extension connected, webchat test must report ok=False + last_error
+        t = client.post("/admin/providers/webchat-bridge/test", headers=headers)
+        assert t.status_code == 200
+        tbody = t.json()
+        assert tbody["ok"] is False
+        assert tbody["bridge_state"] == "error"
+        assert tbody["last_error"]
+        assert tbody["error"] == tbody["last_error"]
+
+        # CORS preflight must allow DELETE on /admin/providers/{id}
+        preflight = client.options(
+            "/admin/providers/prov_123",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "DELETE",
+            },
+        )
+        assert preflight.status_code == 204
+        assert "DELETE" in preflight.headers.get("access-control-allow-methods", "")
